@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Rpc, handleNotification } from "./acp_client.mjs";
 import { ensureDeps } from "./ensure_deps.mjs";
 import { loadModelPools, modelPricing, rankModels, chooseVariant, loadDefaults } from "../../../bin/lib/model-picker.js";
-import { mergeAvailableModels, modelDisplayName, sessionModels } from "./tmr_models.mjs";
+import { configurePhaseModel, groupSessionModels, mergeAvailableModels } from "./tmr_models.mjs";
 import * as ui from "./tmr_ui.mjs";
 import * as input from "./tmr_web_input.mjs";
 import * as review from "./tmr_review.mjs";
@@ -122,36 +122,21 @@ async function fetchIssue(input, cwd) {
 }
 
 // ------------------------------------------------------------------- modelos
-const priceOf = (e) =>
-  e.input == null && e.output == null ? "custo desconhecido" : `$${fmt$(e.input)}/M in · $${fmt$(e.output)}/M out`;
-const fmt$ = (v) => (v == null ? "?" : String(v));
-const fmtCtx = (c) => (c ? Math.round(c / 1000) + "k" : "?");
+async function pickModelForRole(platform, role, catalog, previous) {
+  const { entries, choices } = await catalog;
+  const options = entries.map(({ modelValue, label, input, output, context }, index) => ({
+    id: modelValue, label, input, output, context, recommended: index === 0,
+  }));
+  const defaultIndex = Math.max(0, options.findIndex(({ id }) => id === previous));
+  const index = await input.pickModel(`Modelo para ${role}`, options, defaultIndex);
+  const entry = entries[index];
+  return { entry, choice: choices.get(entry.modelValue) };
+}
 
-async function pickModelForRole(platform, role, catalog) {
-  const { pool, available, defaults } = await catalog;
-  const roleDefault = platform === "opencode" ? defaults?.opencode?.[role] : defaults?.codex?.[role];
-  const ranked = rankModels(pool, platform, role, roleDefault);
-  if (!ranked.length && !available?.length) {
-    console.error(`(sem modelos no pool de ${platform} — usando default do papel)`);
-    return { modelValue: roleDefault?.model ?? roleDefault ?? "", label: String(roleDefault?.model ?? roleDefault ?? "default"), input: null, output: null };
-  }
-  // disponíveis no harness: filtra o pool ranqueado; modelos fora do catálogo
-  // de preços entram no fim com "custo desconhecido" — a lista é a COMPLETA
-  // de disponíveis, estável por run (sondada uma vez, nunca re-cresce)
-  const ranked_all = mergeAvailableModels(ranked, available);
-  const options = ranked_all.map((e, i) => {
-    const varHint = e.input != null ? chooseVariant(e, role, roleDefault?.variant ?? null) : null;
-    const rec = i === 0 ? `${ui.icons.star} ` : "";
-    return `${rec}${modelDisplayName(e)}  ${priceOf(e)}  ctx ${fmtCtx(e.context)}${varHint ? ` · var ${varHint}` : ""}`;
-  });
-  const idx = await input.select(
-    `Modelo para o agente ${role.toUpperCase()} — ${ranked_all.length} disponíveis no ${platform} (ordenado por qualidade × custo)`,
-    options,
-    1,
-  );
-  const chosen = ranked_all[idx];
-  console.log(`  ${ui.icons.ok} ${role}: ${ui.paint.bold(chosen.label)} ${ui.paint.gray(`(${chosen.modelValue})`)}`);
-  return chosen;
+function pickEffortForRole(role, roleDefault, entry, options, current) {
+  const variants = options.map(({ value }) => value);
+  const preferred = current ?? chooseVariant({ variants }, role, roleDefault?.variant ?? null);
+  return input.pickEffort(entry, options, preferred);
 }
 
 // ------------------------------------------------------------------- métricas
@@ -217,7 +202,7 @@ async function finishCancelledPrompt(response) {
 }
 
 // ------------------------------------------------------------------- run de fase via ACP
-async function runPhase({ preset, cwd, role, model, selectModel, rolePrompt, task, prevContext, metrics, renderer, mcpServer, reportMcp, skillsPrompt }) {
+async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, selectEffort, onModel, rolePrompt, task, prevContext, metrics, renderer, mcpServer, reportMcp, skillsPrompt }) {
   const toolCalls = new Map();
   const uniqueSession = tools.size;
   const usage = new SessionUsage();
@@ -327,7 +312,7 @@ async function runPhase({ preset, cwd, role, model, selectModel, rolePrompt, tas
 
     mcp = observeMcp(mcpServer, reportMcp);
     const newParams = { cwd, mcpServers: [mcp.server] };
-    if (model?.modelValue) newParams.model = model.modelValue;
+    if (preset.platform === "opencode" && model?.modelValue) newParams.model = model.modelValue;
     const info = await rpc.request("session/new", newParams, 120_000).catch((error) => {
       if (error.acpError?.code === -32000 || /auth/i.test(error.message)) fail(`Harness requer autenticação. Execute ${preset.authHint}.`, 3);
       throw error;
@@ -335,19 +320,15 @@ async function runPhase({ preset, cwd, role, model, selectModel, rolePrompt, tas
     sessionId = info?.sessionId;
     if (!sessionId) throw new Error("O harness não abriu uma sessão ACP.");
     mcp.update();
-    const { option, available, current } = sessionModels(info);
-    const selected = model ?? await selectModel(available);
-    const modelValue = selected.modelValue;
-    let activeModel = current;
-    if (option && modelValue && current !== modelValue) {
-      const config = await rpc.request("session/set_config_option", { sessionId, configId: option.id, value: modelValue }, 30_000);
-      activeModel = sessionModels(config ?? {}).current ?? modelValue;
-    } else if (!option && info.models && modelValue && current !== modelValue) {
-      await rpc.request("session/set_model", { sessionId, modelId: modelValue }, 30_000);
-      activeModel = modelValue;
-    }
-    activeModel ??= modelValue;
-    const pricing = activeModel && activeModel !== modelValue ? await modelPricing(preset.platform, activeModel) : selected;
+    const { selected, activeModel, level } = await configurePhaseModel({
+      rpc, sessionId, info, platform: preset.platform, saved: model, forced: forcedModel,
+      pickModel: selectModel, pickEffort: selectEffort,
+    });
+    const pricing = activeModel && activeModel !== selected?.modelValue
+      ? await modelPricing(preset.platform, activeModel)
+      : selected ?? { label: "Padrão do harness", input: null, output: null };
+    onModel(selected ?? pricing);
+    console.log(`  ${ui.icons.ok} ${role} · ${pricing.label}${level ? ` · ${level}` : ""}`);
 
     let stopRequested = false;
     let resolveStopped;
@@ -539,7 +520,7 @@ async function main() {
       log: (message) => input.log(/falhou|NÃO instalado|não iniciou|aviso:/i.test(message) ? "warn" : "info", message) });
   }
 
-  let catalog;
+  let defaults;
   if (!saved) {
     await installArtifacts(cwd, harness);
     await maybeCleanPlanning(cwd);
@@ -604,13 +585,23 @@ async function main() {
 
   const runAgent = async (role, context, instructions = "") => {
     input.setRole(role);
-    if (forcedModel && !models[role]) models[role] = await modelPricing(harness, forcedModel);
-    const selectModel = async (available) => {
-      catalog ??= Promise.all([
-        loadModelPools([harness], available.map(({ value }) => value)),
-        loadDefaults(SOURCE_ROOT),
-      ]).then(([pools, defaults]) => ({ pool: pools[harness] ?? [], available, defaults }));
-      return models[role] = await pickModelForRole(harness, role, catalog);
+    if (forcedModel && models[role]?.modelValue !== forcedModel) models[role] = await modelPricing(harness, forcedModel);
+    let catalog;
+    let roleDefault;
+    const selectModel = (available, previous) => {
+      catalog ??= (async () => {
+        const groups = groupSessionModels(available);
+        const [pools, configured] = await Promise.all([
+          loadModelPools([harness], groups.map(({ modelValue }) => modelValue)),
+          defaults ??= loadDefaults(SOURCE_ROOT),
+        ]);
+        roleDefault = configured[harness]?.[role];
+        const ranked = rankModels(pools[harness] ?? [], harness, role, roleDefault);
+        const entries = mergeAvailableModels(ranked, groups.map(({ modelValue, name }) => ({ value: modelValue, name })));
+        const choices = new Map(groups.map((group) => [group.modelValue, group]));
+        return { entries, choices };
+      })();
+      return pickModelForRole(harness, role, catalog, previous);
     };
     const rolePrompt = [await rolePromptFor(role), instructions].filter(Boolean).join("\n\n");
     do {
@@ -619,8 +610,11 @@ async function main() {
       publish();
       availableSkills = await review.availableApprovedSkills(installedSkills, cwd, harness);
       phaseText.set(role, "");
+      catalog = undefined;
       const result = await runPhase({
-        preset: AGENT_PRESETS[harness], cwd, role, model: models[role], selectModel,
+        preset: AGENT_PRESETS[harness], cwd, role, model: models[role], forcedModel, selectModel,
+        selectEffort: (...args) => pickEffortForRole(role, roleDefault, ...args),
+        onModel: (selected) => { models[role] = selected; },
         rolePrompt, task, prevContext: context, metrics, renderer: makeRenderer(role), mcpServer: integrations.mcpServer,
         skillsPrompt: review.approvedSkillsPrompt(availableSkills),
         reportMcp: (status) => {

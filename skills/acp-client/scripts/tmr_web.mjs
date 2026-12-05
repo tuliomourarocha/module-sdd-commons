@@ -18,7 +18,9 @@ function validAnswer(prompt, value) {
   switch (prompt.kind) {
     case "text": return text(value) && (!prompt.required || !!value.trim());
     case "confirm": return typeof value === "boolean";
-    case "select": return Number.isInteger(value) && value >= 0 && value < prompt.options.length;
+    case "select":
+    case "model": return Number.isInteger(value) && value >= 0 && value < prompt.options.length;
+    case "effort": return value === null || prompt.options.some((option) => option.value === value);
     case "review": return value && text(value.text) && Array.isArray(value.skills) &&
       value.skills.every((index) => Number.isInteger(index) && index >= 0 && index < (prompt.suggestions?.remote.length ?? 0));
     default: return false;

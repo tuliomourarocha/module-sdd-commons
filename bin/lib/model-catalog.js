@@ -217,7 +217,7 @@ export const QUOTA_COST = {
   "gpt-4.1": 0.7,
 };
 
-export const VARIANT_ORDER = ["none", "low", "medium", "high", "xhigh", "max"];
+export const VARIANT_ORDER = ["none", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 export const DEFAULT_VARIANTS = {
   "gpt-6-luna": ["none", "low", "medium", "high", "xhigh", "max"],

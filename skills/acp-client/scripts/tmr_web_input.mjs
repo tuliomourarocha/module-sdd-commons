@@ -49,6 +49,9 @@ function prompt(kind, title, data = {}) {
 export const ask = (title, data) => prompt("text", title, data);
 export const confirm = (title, defaultValue, hint) => prompt("confirm", title, { defaultValue: defaultValue === "s", hint });
 export const select = (title, options, defaultIndex) => prompt("select", title, { options, defaultIndex: defaultIndex - 1 });
+export const pickModel = (title, options, defaultIndex) => prompt("model", title, { options, defaultIndex });
+export const pickEffort = ({ label, modelValue }, options, defaultValue) =>
+  prompt("effort", "Nível de raciocínio", { model: { label, id: modelValue }, options, defaultValue });
 export const review = (title, output, suggestions) => prompt("review", title, { output, suggestions });
 export function setSteering(callback) {
   steering = callback;

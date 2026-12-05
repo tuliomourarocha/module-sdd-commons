@@ -185,9 +185,10 @@ function changeSelection(id) {
   render();
 }
 
-function openDialog(title, body, actions, onSubmit, kind) {
+function openDialog(title, body, actions, onSubmit, kind, variant = "") {
   if (prompt.open) prompt.close();
   prompt.dataset.kind = kind;
+  prompt.dataset.variant = variant;
   const header = element("div", { class: "dialog-header" }, element("h2", { id: "prompt-title" }, title),
     element("button", { type: "button", class: "icon-btn", "aria-label": "Fechar" }, "×"));
   header.querySelector("button").onclick = () => prompt.close();
@@ -213,6 +214,112 @@ function openDialog(title, body, actions, onSubmit, kind) {
   prompt.showModal();
 }
 
+const tokenPrice = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "USD", maximumFractionDigits: 6 });
+const contextSize = new Intl.NumberFormat("pt-BR", { notation: "compact", maximumFractionDigits: 1 });
+const price = (value) => Number.isFinite(value) ? tokenPrice.format(value) : "—";
+
+function modelIdentity({ id, label, context }) {
+  return element("span", { class: "model-identity" },
+    element("strong", { class: "model-name" }, label),
+    id !== label ? element("span", { class: "model-id" }, id) : null,
+    context ? element("span", { class: "model-context" }, `Contexto ${contextSize.format(context)}`) : null);
+}
+
+function modelPicker(step, proceed) {
+  proceed.textContent = "Selecionar modelo";
+  const search = element("input", { type: "search", placeholder: "Nome, versão ou provedor", "aria-label": "Buscar modelos", autofocus: "" });
+  const status = element("span", { class: "model-count", role: "status" });
+  const list = element("div", { class: "model-list", role: "group", "aria-label": "Modelos disponíveis" });
+  const scores = step.options.map(({ input, output }) => Number.isFinite(input) && Number.isFinite(output) ? input + output : null);
+  const ceiling = Math.log1p(Math.max(0, ...scores));
+  const meters = ["Baixo", "Moderado", "Médio", "Alto", "Muito alto"];
+  const rows = step.options.map((model, index) => {
+    const radio = element("input", { class: "sr-only", type: "radio", name: "model", value: index });
+    radio.checked = index === step.defaultIndex;
+    const score = scores[index];
+    const level = score > 0 ? Math.ceil(5 * Math.log1p(score) / ceiling) : 0;
+    const cost = score == null ? "Tarifa incompleta" : score === 0 ? "Tarifa zero" : meters[level - 1];
+    const meter = element("span", { class: "model-meter", role: "img", "aria-label": `Custo relativo: ${cost}`, title: cost },
+      ...meters.map((_, segment) => element("i", { class: segment < level ? "filled" : "" })));
+    const row = element("label", { class: "model-row" },
+      radio, element("span", { class: "picker-indicator", "aria-hidden": "true" }), modelIdentity(model),
+      model.recommended ? element("span", { class: "model-recommended", title: "Recomendado para este agente" }, "★", element("span", { class: "sr-only" }, " Recomendado")) : null,
+      element("span", { class: "model-prices" },
+        element("span", {}, element("span", { class: "sr-only" }, "Entrada "), price(model.input)),
+        element("span", {}, element("span", { class: "sr-only" }, "Saída "), price(model.output)),
+        meter));
+    list.append(row);
+    return { row, radio, text: `${model.label} ${model.id}`.toLowerCase() };
+  });
+  const emptyList = element("p", { class: "empty model-empty" }, "Nenhum modelo encontrado.");
+  list.append(emptyList);
+  const update = () => {
+    const terms = search.value.toLowerCase().trim().split(/\s+/);
+    const visible = rows.filter(({ row, radio, text }) => {
+      row.hidden = radio.disabled = !terms.every((term) => text.includes(term));
+      return !row.hidden;
+    });
+    if (visible.length && !visible.some(({ radio }) => radio.checked)) visible[0].radio.checked = true;
+    proceed.disabled = visible.length === 0;
+    emptyList.hidden = visible.length !== 0;
+    status.textContent = `${visible.length} de ${rows.length} modelos`;
+    list.scrollTop = 0;
+  };
+  search.addEventListener("input", update);
+  search.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowDown") return;
+    event.preventDefault();
+    rows.find(({ radio }) => radio.checked && !radio.disabled)?.radio.focus();
+  });
+  list.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      form.requestSubmit(proceed);
+    }
+  });
+  update();
+  const caption = element("div", { class: "model-columns" }, element("span", {}, "USD por 1 mi de tokens"),
+    element("span", {}, "Entrada"), element("span", {}, "Saída"), element("span", {}, "Custo"));
+  const hint = element("p", { class: "model-hint muted" }, "O termômetro compara a soma das tarifas de entrada e saída entre os modelos do catálogo.");
+  return {
+    body: [element("div", { class: "model-search" }, search, status), caption, list, hint],
+    read: () => Number(rows.find(({ radio }) => radio.checked && !radio.disabled)?.radio.value),
+  };
+}
+
+function effortPicker(step, proceed) {
+  proceed.textContent = "Usar modelo";
+  const defaultValue = step.options.find(({ value }) => value === step.defaultValue)?.value ?? step.options[0].value;
+  const description = element("p", { class: "effort-description muted", role: "status" });
+  const choices = step.options.map(({ value, name }) => {
+    const radio = element("input", { class: "sr-only", type: "radio", name: "effort", value });
+    radio.checked = value === defaultValue;
+    return radio;
+  });
+  const group = element("div", { class: "effort-options", role: "group", "aria-label": "Níveis de raciocínio" },
+    ...step.options.map(({ name }, index) => element("label", { class: "effort-option" }, choices[index],
+      element("span", { class: "picker-indicator", "aria-hidden": "true" }), name)));
+  const selected = () => choices.findIndex(({ checked }) => checked);
+  const update = () => {
+    const detail = step.options[selected()].description;
+    description.textContent = detail ?? "";
+    description.hidden = !detail;
+  };
+  group.addEventListener("change", update);
+  group.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      form.requestSubmit(proceed);
+    }
+  });
+  choices[selected()].setAttribute("autofocus", "");
+  update();
+  return {
+    body: [element("div", { class: "effort-model" }, modelIdentity(step.model)), group, description],
+    read: (button) => button?.value === "back" ? null : choices[selected()].value,
+  };
+}
+
 function showPrompt(run, step) {
   const body = step.hint ? [element("p", { class: "muted" }, step.hint)] : [];
   const proceed = element("button", { class: "primary", value: "yes" }, step.kind === "confirm" ? "Confirmar" : "Continuar");
@@ -236,6 +343,12 @@ function showPrompt(run, step) {
     body.push(options);
     read = () => options.selectedIndex;
   }
+  if (step.kind === "model" || step.kind === "effort") {
+    const picker = step.kind === "model" ? modelPicker(step, proceed) : effortPicker(step, proceed);
+    if (step.kind === "effort") actions.push(element("button", { class: "secondary", value: "back" }, "Trocar modelo"));
+    body.push(...picker.body);
+    read = picker.read;
+  }
   if (step.kind === "review") {
     body.push(element("pre", { tabindex: "0" }, step.output || "Nenhum texto retornado pelo agente."));
     const local = step.suggestions?.local ?? [];
@@ -252,7 +365,7 @@ function showPrompt(run, step) {
     body.push(feedback);
     read = () => ({ text: feedback.value.trim(), skills: checks.flatMap((check, index) => check.checked ? [index] : []) });
   }
-  openDialog(step.title, body, actions, (button) => api("/api/answer", { runId: run.id, id: step.id, value: read(button) }), "workflow");
+  openDialog(step.title, body, actions, (button) => api("/api/answer", { runId: run.id, id: step.id, value: read(button) }), "workflow", step.kind);
 }
 
 $("start").onclick = async () => {

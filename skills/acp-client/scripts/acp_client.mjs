@@ -24,7 +24,7 @@
  *   --agent opencode|codex     qual harness iniciar (default: opencode)
  *   --cwd <dir>                diretório da sessão (default: cwd do processo)
  *   --session <id>             retomar sessão existente (session/load)
- *   --model <provider/model>   hint de modelo no session/new
+ *   --model <id>               modelo da sessão
  *   --permission safe|allow-all|ask
  *                              safe (default): allow "read"; edit/delete/move
  *                              dependem de TTY (y/n) ou são rejeitados.
@@ -44,6 +44,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { ensureDeps } from "./ensure_deps.mjs";
+import { applySessionModel } from "./tmr_models.mjs";
 
 const AGENT_PRESETS = {
   opencode: { command: "opencode", args: ["acp"], authHint: "opencode auth login" },
@@ -577,21 +578,24 @@ async function main() {
 
   // 2) session/new ou session/load
   let sessionId;
+  const configureCodexModel = opts.agent === "codex" && !opts.command && opts.model;
   try {
+    let info;
     if (opts.session) {
-      const loaded = await rpc.request("session/load", { sessionId: opts.session, cwd: opts.cwd, mcpServers: [] }, 120_000);
-      sessionId = loaded?.sessionId ?? opts.session;
-      renderer.emit({ type: "status", message: `sessão retomada: ${sessionId}` });
+      info = await rpc.request("session/load", { sessionId: opts.session, cwd: opts.cwd, mcpServers: [] }, 120_000);
+      sessionId = info?.sessionId ?? opts.session;
     } else {
       const params = { cwd: opts.cwd, mcpServers: [] };
       if (opts.mode) params.mode = opts.mode;
-      if (opts.model) params.model = opts.model;
-      const info = await rpc.request("session/new", params, 120_000);
+      if (opts.model && !configureCodexModel) params.model = opts.model;
+      info = await rpc.request("session/new", params, 120_000);
       sessionId = info?.sessionId;
-      renderer.emit({ type: "status", message: `sessão criada: ${sessionId}` });
     }
+    if (!sessionId) throw new Error("O harness não abriu uma sessão ACP.");
+    if (configureCodexModel) await applySessionModel(rpc, sessionId, info ?? {}, opts.model);
+    renderer.emit({ type: "status", message: `sessão ${opts.session ? "retomada" : "criada"}: ${sessionId}` });
   } catch (err) {
-    fail(`session/new|load falhou: ${err.message}`, 4);
+    fail(`preparação da sessão falhou: ${err.message}`, 4);
   }
   ui?.setSession(sessionId);
 
