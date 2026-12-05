@@ -26,6 +26,7 @@ let view = "overview";
 let filter = "all";
 let live = true;
 let frozenLogs = [];
+const expandedLogs = new Set();
 let online = false;
 let stepId;
 let sending = false;
@@ -83,6 +84,28 @@ function renderRuns(run) {
   $("stop-phase").disabled = !run || run.id !== active()?.id || !run.steering || !online;
 }
 
+function logBody(log) {
+  const [summary, ...lines] = log.text.split("\n");
+  if (!lines.length || !["file", "tool", "warn"].includes(log.level)) return log.text;
+  const body = element("pre", { class: "log-detail" });
+  if (log.level === "file") {
+    body.append(...lines.map((line) => {
+      const kind = /^(@@ |--- |\+\+\+ )/.test(line) ? "diff-header" :
+        line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-remove" : "";
+      return element("span", { class: kind }, line + "\n");
+    }));
+  } else {
+    body.textContent = lines.join("\n");
+  }
+  const details = element("details", {}, element("summary", {}, summary), body);
+  details.open = expandedLogs.has(log.id);
+  details.addEventListener("toggle", () => {
+    if (details.open) expandedLogs.add(log.id);
+    else expandedLogs.delete(log.id);
+  });
+  return details;
+}
+
 function renderLogs(run) {
   const rows = $("log-rows");
   const atEnd = rows.scrollHeight - rows.scrollTop - rows.clientHeight < 48;
@@ -92,7 +115,7 @@ function renderLogs(run) {
     element("time", {}, clock.format(log.time)),
     element("span", { class: `log-level ${log.level}` }, { info: "INFO", tool: "TOOL", warn: "AVISO", file: "ARQ" }[log.level]),
     element("span", { class: "log-role" }, log.role ?? "ACP"),
-    element("span", { class: "log-text" }, log.text))) : [empty("Nenhum evento para exibir.")]));
+    element("div", { class: "log-text" }, logBody(log)))) : [empty("Nenhum evento para exibir.")]));
   if (live && atEnd && runs.length) rows.scrollTop = rows.scrollHeight;
   $("log-count").textContent = `${items.length} eventos`;
   $("log-footer").textContent = run ? `▣ sessão ${run.id.slice(0, 8)} · ${run.harness ?? "ACP"}` : "Aguardando execução";

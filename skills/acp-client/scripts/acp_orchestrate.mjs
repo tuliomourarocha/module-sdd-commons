@@ -14,7 +14,8 @@ import * as ui from "./tmr_ui.mjs";
 import * as input from "./tmr_web_input.mjs";
 import * as review from "./tmr_review.mjs";
 import { serveTmr } from "./tmr_web.mjs";
-import { editDetails, observeFiles, prepareTools, toolOutput } from "./tmr_tools.mjs";
+import { createToolLogger, formatToolEvent, mergeToolUpdate, prepareTools, toolOutput } from "./tmr_tools.mjs";
+import { observeDiffs } from "./acp_diffs.mjs";
 import { mcpAgentEnv, observeMcp } from "./tmr_mcp.mjs";
 import { deliveryStart, runDelivery } from "./tmr_delivery.mjs";
 import { phaseProblem, recoveryOwner, settleStage } from "./tmr_recovery.mjs";
@@ -208,7 +209,9 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
     const marker = status === "reescrito" ? "⟐ rtk ✓" : "⟐ rtk";
     input.log(status === "falhou" ? "warn" : "tool", `${marker} · ${status} · ${command}`);
   }, warn) : null;
-  const files = await observeFiles(cwd, (message) => input.log("file", message));
+  const emit = (event) => renderer.emit(event);
+  const files = await observeDiffs(cwd, emit);
+  const logTool = createToolLogger(emit, files.report);
   const child = spawn(preset.command, preset.args, {
     cwd, env: { ...audit?.env, ...env, PATH: audit?.env.PATH ?? env.PATH, SDD_ACP_MANAGES_SHIPPER: "1" }, stdio: ["pipe", "pipe", "pipe"],
   });
@@ -222,25 +225,21 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
   let mcp;
   const rpc = new Rpc(child, {
     onEvent: (msg) => {
-      handleNotification(msg, { emit: (o) => renderer.emit(o) });
+      handleNotification(msg, renderer, undefined, logTool);
       const u = msg.params?.update ?? {};
       if (u.sessionUpdate === "usage_update" && msg.params.sessionId === sessionId && !u._meta?.["opencode/child-session"]) {
         usage.update(u);
       }
       if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
         const previous = toolCalls.get(u.toolCallId);
-        const tool = { ...previous, ...u };
+        const tool = mergeToolUpdate(previous, u);
         toolCalls.set(u.toolCallId, tool);
         const key = `${uniqueSession}:${role}:${u.toolCallId}`;
         const rawCommand = tool.rawInput?.command;
         const title = typeof rawCommand === "string" ? rawCommand : tool.title ?? "Ferramenta ACP";
         if (u.toolCallId) tools.set(key, { title, role, status: tool.status ?? "pending" });
-        if (u.sessionUpdate === "tool_call") {
-          metrics.addTool(role, title);
-          if (title !== u.title) input.log("tool", title);
-        }
-        if (tool.status === "completed") {
-          for (const [file, action] of editDetails(tool)) files.log(file, action);
+        if (u.sessionUpdate === "tool_call") metrics.addTool(role, title);
+        if (tool.status === "completed" && previous?.status !== "completed") {
           if (tool.name === "skill") {
             const skill = tool.rawInput?.name ?? tool.rawInput?.id ?? tool.rawInput?.skill;
             if (typeof skill === "string" && /^[\w.@/-]+$/.test(skill)) bump(metrics.phase(role).skills, skill);
@@ -286,9 +285,10 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
       if (m === "fs/write_text_file") {
         const p = path.resolve(cwd, req.params?.path ?? "");
         if (!p.startsWith(cwd + path.sep) && p !== cwd) throw new Error(`fora do cwd: ${p}`);
-        await fs.mkdir(path.dirname(p), { recursive: true });
-        await fs.writeFile(p, req.params?.content ?? "", "utf8");
-        files.log(p, "Gravado");
+        await files.write(p, async () => {
+          await fs.mkdir(path.dirname(p), { recursive: true });
+          await fs.writeFile(p, req.params?.content ?? "", "utf8");
+        });
         return {};
       }
       throw new Error(`método não suportado: ${m}`);
@@ -448,10 +448,10 @@ function makeRenderer(role) {
       if (obj.type === "agent_text") {
         phaseText.set(role, (phaseText.get(role) ?? "") + obj.text);
         input.log("info", obj.text, true);
-      } else if (obj.type === "tool_call") {
-        input.log("tool", obj.title ?? "Ferramenta ACP");
-      } else if (obj.type === "tool_update" && obj.status === "failed") {
-        input.log("warn", `Falha em ${obj.title}`);
+      } else if (obj.type === "tool_call" || obj.type === "tool_update") {
+        input.log(obj.status === "failed" ? "warn" : "tool", formatToolEvent(obj));
+      } else if (obj.type === "file_diff") {
+        input.log("file", formatToolEvent(obj));
       } else if (obj.type === "plan") {
         for (const e of obj.entries) input.log("info", `${e.status} · ${e.content}`);
       } else if (obj.type === "permission") {

@@ -47,7 +47,8 @@ import readline from "node:readline";
 import { ensureDeps } from "./ensure_deps.mjs";
 import { AGENT_PRESETS, authRequired, depsExcludedFor, findExecutable, resolveAgentPreset } from "./acp_agents.mjs";
 import { applySessionModel, configureCodexMode } from "./tmr_models.mjs";
-import { codegraphServer } from "./tmr_tools.mjs";
+import { codegraphServer, createToolLogger, formatToolEvent } from "./tmr_tools.mjs";
+import { observeDiffs } from "./acp_diffs.mjs";
 import { mcpAgentEnv } from "./tmr_mcp.mjs";
 import { codexRtkEnv, observeRtk, reviewCodexRtk } from "./tmr_rtk.mjs";
 
@@ -243,12 +244,9 @@ class Renderer {
         process.stdout.write(`\n💬 ${obj.text}`);
         break;
       case "tool_call":
-        process.stdout.write(`\n  ▸ [${obj.status ?? obj.kind ?? "tool"}] ${obj.title}`);
-        if (obj.kind && obj.status) process.stdout.write(` (${obj.kind})`);
-        process.stdout.write("\n");
-        break;
       case "tool_update":
-        process.stdout.write(`  ✔ ${obj.title} → ${obj.status}\n`);
+      case "file_diff":
+        process.stdout.write(`\n${formatToolEvent(obj)}\n`);
         break;
       case "plan":
         for (const e of obj.entries)
@@ -347,8 +345,11 @@ async function handleAgentRequest(req, ctx) {
       // safe: escrita via fs só se o turno já liberou edit — conservador: nega
       throw new Error(`escrita negada pela policy '${ctx.opts.permission}': ${p}`);
     }
-    await fs.mkdir(path.dirname(path.resolve(ctx.opts.cwd, p)), { recursive: true });
-    await fs.writeFile(path.resolve(ctx.opts.cwd, p), content ?? "", "utf8");
+    const file = path.resolve(ctx.opts.cwd, p);
+    await ctx.files.write(file, async () => {
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, content ?? "", "utf8");
+    });
     return {};
   }
   if (m.startsWith("terminal/")) throw new Error("terminal não habilitado neste client");
@@ -542,7 +543,10 @@ async function main() {
         ui?.event(`↪ steering imediato: ${item.text.slice(0, 120)}`);
         steerPromises.push(
           rpc.request("session/prompt", { sessionId, prompt: [{ type: "text", text: item.text }] })
-            .then((r) => renderer.emit({ type: "result", sessionId, stopReason: r?.stopReason ?? "steer_end" }))
+            .then(async (r) => {
+              await files.scan();
+              renderer.emit({ type: "result", sessionId, stopReason: r?.stopReason ?? "steer_end" });
+            })
             .catch((e) => {
               if (!this.cancelled) {
                 this.queue.push(item);
@@ -560,6 +564,12 @@ async function main() {
 
   const roots = [path.resolve(opts.cwd)];
 
+  const emitTool = (event) => {
+    renderer.emit(event);
+    ui?.event(formatToolEvent(event));
+  };
+  const files = await observeDiffs(opts.cwd, emitTool);
+  const logTool = createToolLogger(emitTool, files.report);
   let child;
   try {
     child = spawn(preset.command, preset.args, { cwd: opts.cwd, env: { ...audit?.env, ...env, PATH: audit?.env.PATH ?? env.PATH }, stdio: ["pipe", "pipe", "pipe"] });
@@ -568,9 +578,9 @@ async function main() {
   }
   child.stdin.on("error", () => {});
 
-  const ctx = { opts, rl, roots, renderer };
+  const ctx = { opts, rl, roots, renderer, files };
   const rpc = new Rpc(child, {
-    onEvent: (msg) => handleNotification(msg, renderer, ui),
+    onEvent: (msg) => handleNotification(msg, renderer, ui, logTool),
     onRequest: (msg) => handleAgentRequest(msg, ctx),
   });
 
@@ -654,6 +664,7 @@ async function main() {
       turnFailed = true;
     }
     steering.turnActive = false;
+    await files.scan();
     ui?.event(`■ turno encerrado (${stopReason})`);
     renderer.emit({ type: "result", sessionId, stopReason });
   }
@@ -687,19 +698,21 @@ async function main() {
   await steering.flush();
 
   // fim: encerra UI e agente
+  await files.stop();
   if (ui) await ui.end();
   try { rpc.notify("session/cancel", { sessionId }); } catch {}
   child.stdin?.end();
-  const exited = await new Promise((res) => {
+  await new Promise((res) => {
     if (child.exitCode !== null || child.signalCode) return res(null);
-    child.on("exit", () => res(null));
-    setTimeout(() => { child.kill("SIGTERM"); res(null); }, 3000);
+    const timer = setTimeout(() => { child.kill("SIGTERM"); res(null); }, 3000);
+    child.once("exit", () => { clearTimeout(timer); res(null); });
   });
+  await new Promise((resolve) => process.stdout.write("", resolve));
   process.exit(turnFailed ? 4 : 0);
 }
 
 // ------------------------------------------------------------- notificações ACP
-export function handleNotification(msg, renderer, ui) {
+export function handleNotification(msg, renderer, ui, logTool) {
   if (msg.method !== "session/update") return;
   const u = msg.params?.update ?? {};
   switch (u.sessionUpdate) {
@@ -713,14 +726,9 @@ export function handleNotification(msg, renderer, ui) {
       if (t) renderer.emit({ type: "thought", text: t });
       break;
     }
-    case "tool_call": {
-      renderer.emit({ type: "tool_call", title: u.title, kind: u.kind, status: u.status });
-      ui?.event(`▸ ${u.status ?? ""} ${u.title ?? ""}`);
-      break;
-    }
+    case "tool_call":
     case "tool_call_update": {
-      if (u.status && u.status !== "in_progress")
-        renderer.emit({ type: "tool_update", title: u.title ?? "(tool)", status: u.status });
+      logTool?.(u, msg.params?.sessionId);
       break;
     }
     case "plan": {

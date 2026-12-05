@@ -49,6 +49,73 @@ test("devolve a decisão de shell no formato ACP e prioriza a aprovação única
   assert.match(result.stdout, /"stopReason":"end_turn"/);
 });
 
+test("o client correlaciona logs ACP e exibe diffs do protocolo e do worktree", async (t) => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "sdd-acp-logs-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const git = (...args) => {
+    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  git("init", "-q");
+  await writeFile(path.join(cwd, "native.txt"), "original\n");
+  await writeFile(path.join(cwd, "local.txt"), "commit\n");
+  await writeFile(path.join(cwd, "deleted.txt"), "remover\n");
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "base");
+  await writeFile(path.join(cwd, "local.txt"), "edição prévia\n");
+  await writeFile(path.join(cwd, "untouched.txt"), "local\n");
+
+  const agent = String.raw`
+    const fs = require('node:fs');
+    const { resolve } = require('node:path');
+    const send = (message) => console.log(JSON.stringify({jsonrpc:'2.0', ...message}));
+    const update = (sessionUpdate, toolCallId, fields) =>
+      send({method:'session/update',params:{sessionId:'fixture',update:{sessionUpdate,toolCallId,...fields}}});
+    require('node:readline').createInterface({input:process.stdin}).on('line', (line) => {
+      const {id, method} = JSON.parse(line);
+      if (method === 'initialize') send({id, result:{protocolVersion:1}});
+      if (method === 'session/new') send({id, result:{sessionId:'fixture'}});
+      if (method !== 'session/prompt') return;
+      update('tool_call','edit',{title:'Editar configuração',name:'edit',kind:'edit',status:'pending'});
+      update('tool_call_update','edit',{status:'in_progress',locations:[{path:'native.txt',line:1}]});
+      fs.writeFileSync('native.txt','atualizado\n');
+      update('tool_call_update','edit',{status:'completed',content:[{
+        type:'diff',path:resolve('native.txt'),oldText:'original\n',newText:'atualizado\n'
+      }]});
+      update('tool_call','shell',{title:'Executar comando',kind:'execute',status:'in_progress',
+        rawInput:{command:'atualizar arquivos',cwd:process.cwd(),apiToken:'ocultar-me'}});
+      fs.writeFileSync('local.txt','commit\n');
+      fs.writeFileSync('new file.txt','novo\n');
+      fs.unlinkSync('deleted.txt');
+      update('tool_call_update','shell',{status:'failed',rawOutput:{exitCode:1,stderr:'falha de exemplo'}});
+      send({id,result:{stopReason:'end_turn'}});
+    });`;
+  const client = fileURLToPath(new URL("../bin/sdd-acp.js", import.meta.url));
+  const result = spawnSync(process.execPath, [client, "client", "--command", process.execPath, "--arg", "-e", "--arg", agent,
+    "--cwd", cwd, "--no-ensure", "--json", "Relate as alterações"], { encoding: "utf8", timeout: 6000 });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const events = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
+  const shell = events.find((event) => event.toolCallId === "shell" && event.type === "tool_call");
+  assert.equal(shell.subject, "atualizar arquivos");
+  assert.match(shell.input, /atualizar arquivos/);
+  assert.match(shell.input, /\[oculto\]/);
+  assert.doesNotMatch(shell.input, /ocultar-me/);
+  const failure = events.find((event) => event.status === "failed");
+  assert.equal(failure.title, shell.title);
+  assert.equal(failure.toolCallId, "shell");
+  assert.ok(failure.durationMs >= 0);
+  assert.match(failure.output, /falha de exemplo/);
+  assert.deepEqual(events.find((event) => event.toolCallId === "edit" && event.status === "in_progress").locations, ["native.txt:1"]);
+  const diffs = events.filter((event) => event.type === "file_diff");
+  assert.equal(diffs.length, 4);
+  const patches = Object.fromEntries(diffs.map(({ path, patch }) => [path, patch]));
+  assert.match(patches["native.txt"], /-original\n\+atualizado/);
+  assert.match(patches["local.txt"], /-edição prévia\n\+commit/);
+  assert.match(patches["new file.txt"], /--- \/dev\/null\n\+\+\+ b\/new file.txt/);
+  assert.match(patches["deleted.txt"], /\+\+\+ \/dev\/null[\s\S]*-remover/);
+  assert.equal(events.at(-1).type, "result");
+});
+
 test("carrega o hook Codex ao lado da configuração do usuário e só aprova o hash exibido", async () => {
   const env = codexRtkEnv({ CODEX_CONFIG: '{"hooks":{"Stop":[]},"features":{"example":true}}' });
   const config = JSON.parse(env.CODEX_CONFIG);

@@ -2,6 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import { clip, logText } from "./acp_diffs.mjs";
 import { findExecutable } from "./acp_agents.mjs";
 
 const graphEnv = { ...process.env, CODEGRAPH_TELEMETRY: "0", CODEGRAPH_NO_UPDATE_CHECK: "1" };
@@ -111,67 +112,6 @@ export async function prepareTools({ harness, cwd, ask, onTool }) {
   };
 }
 
-// A comparação do worktree cobre CLIs que escrevem por comandos de shell
-// e adaptadores que não enviam caminhos no evento ACP.
-function gitRoot(cwd) {
-  const root = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8", timeout: 5000 });
-  return root.status === 0 ? root.stdout.trim() : null;
-}
-
-async function worktreeFiles(cwd) {
-  if (!cwd) return null;
-  const result = spawnSync("git", ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--"], {
-    cwd, encoding: "utf8", timeout: 5000, maxBuffer: 4 * 1024 * 1024,
-  });
-  if (result.status !== 0) return null;
-  const files = new Map();
-  const entries = result.stdout.split("\0").filter(Boolean);
-  for (let i = 0; i < entries.length; i++) {
-    const status = entries[i].slice(0, 2);
-    const file = entries[i].slice(3);
-    if (/[RC]/.test(status)) i++;
-    const stat = await fs.lstat(path.join(cwd, file), { bigint: true }).catch(() => null);
-    files.set(path.resolve(cwd, file), status.includes("D") && !stat ? null : `${stat?.mtimeNs}:${stat?.size}`);
-  }
-  return files;
-}
-
-export async function observeFiles(cwd, report) {
-  const recent = new Map();
-  const log = (file, action) => {
-    const relative = path.relative(cwd, path.resolve(cwd, file));
-    const now = Date.now();
-    if (!relative || now - (recent.get(relative) ?? 0) < 2200) return;
-    recent.set(relative, now);
-    report(`${action} · ${relative}`);
-  };
-  const root = gitRoot(cwd);
-  let baseline = await worktreeFiles(root);
-  let scanning;
-  const scan = () => {
-    scanning ??= (async () => {
-      const current = await worktreeFiles(root);
-      if (!current) return;
-      if (baseline) {
-        for (const [file, signature] of current) {
-          if (baseline.get(file) !== signature) log(file, signature == null ? "Removido" : "Alterado");
-        }
-      }
-      baseline = current;
-    })().finally(() => { scanning = null; });
-    return scanning;
-  };
-  const timer = root ? setInterval(scan, 2000) : null;
-  return {
-    log,
-    async stop() {
-      clearInterval(timer);
-      await scanning;
-      await scan();
-    },
-  };
-}
-
 function outputText(value) {
   if (typeof value === "string") return stripVTControlCharacters(value);
   if (value && typeof value === "object") return Object.values(value).map(outputText).filter(Boolean).join("\n");
@@ -184,14 +124,97 @@ export function toolOutput(update, status) {
   return outputText(chunks);
 }
 
-export function editDetails(tool) {
-  const locations = (tool.locations ?? []).map(({ path }) => path).filter((file) => typeof file === "string");
-  const diffs = Array.isArray(tool.content) ? tool.content.filter((item) => item.type === "diff" && typeof item.path === "string") : [];
-  const kinds = { edit: "Editado", delete: "Removido", move: "Movido" };
-  const edit = Object.hasOwn(kinds, tool.kind);
-  const files = new Map(edit ? locations.map((file) => [file, kinds[tool.kind]]) : []);
-  for (const item of diffs) {
-    files.set(item.path, item.oldText === null ? "Criado" : item.newText === null ? "Removido" : "Editado");
+const statusLabel = {
+  pending: "aguardando", in_progress: "em execução", completed: "concluída", failed: "falhou",
+};
+
+function diagnostic(value) {
+  if (typeof value === "string") return clip(logText(value), 5500);
+  if (value == null) return "";
+  return clip(logText(JSON.stringify(value, (key, item) =>
+    /(?:password|passwd|secret|token|api[_-]?key|authorization|credentials|^env$)/i.test(key) ? "[oculto]" : item, 2)), 5500);
+}
+
+function toolSubject(tool, locations) {
+  const input = tool.rawInput;
+  const command = Array.isArray(input?.command) ? diagnostic(input.command) : input?.command;
+  const subject = [command, input?.path, input?.file_path, input?.query, input?.pattern, input?.url, locations[0]]
+    .find((value) => typeof value === "string" && value.trim());
+  if (!subject) return "";
+  const singleLine = logText(subject).trim().replace(/\s*\n\s*/g, " ");
+  return singleLine.length > 240 ? singleLine.slice(0, 239) + "…" : singleLine;
+}
+
+export function mergeToolUpdate(previous, update) {
+  const fields = Object.entries(update).filter(([, value]) => value != null);
+  return { ...previous, ...Object.fromEntries(fields) };
+}
+
+export function formatToolEvent(event) {
+  if (event.type === "file_diff") {
+    const context = event.toolCallId ? ` · ${logText(event.toolCallId)}` : "";
+    return `${event.action} · ${event.path}${context}\n${event.patch}`;
   }
-  return files;
+  const identity = [event.kind, event.name !== event.title ? event.name : null, event.toolCallId].filter(Boolean);
+  const elapsed = event.durationMs === undefined ? "" : ` · ${event.durationMs} ms`;
+  const subject = event.subject && !event.title.includes(event.subject) ? ` · ${event.subject}` : "";
+  const status = Object.hasOwn(statusLabel, event.status) ? statusLabel[event.status] : "atualização";
+  const header = `${event.title}${subject} · ${status}${elapsed}`;
+  return [
+    identity.length ? `${header} [${identity.join(" · ")}]` : header,
+    event.locations?.length ? `Arquivos · ${event.locations.join(", ")}` : "",
+    event.input ? `Entrada\n${event.input}` : "",
+    event.output ? `Saída\n${event.output}` : "",
+  ].filter(Boolean).join("\n");
+}
+
+export function createToolLogger(emit, reportDiff) {
+  const calls = new Map();
+  return (update, sessionId) => {
+    const id = update.toolCallId;
+    const key = JSON.stringify([sessionId, id]);
+    const previous = id ? calls.get(key) : undefined;
+    const tool = mergeToolUpdate(previous?.tool, update);
+    tool.status ??= "pending";
+    const now = performance.now();
+    const started = previous?.started ?? now;
+    const initial = update.sessionUpdate === "tool_call" && !previous;
+    const terminal = tool.status === "completed" || tool.status === "failed";
+    const statusChanged = tool.status !== previous?.tool.status;
+    const input = diagnostic(tool.rawInput);
+    const locations = Array.isArray(tool.locations) ? tool.locations
+      .filter(({ path }) => typeof path === "string")
+      .map(({ path, line }) => logText(line == null ? path : `${path}:${line}`)) : [];
+    const content = Array.isArray(tool.content) ? tool.content : [];
+    const chunks = content.filter((item) => item.type === "content" && item.content?.type === "text")
+      .map((item) => diagnostic(item.content.text));
+    const output = [...new Set([diagnostic(tool.rawOutput), ...chunks, diagnostic(update._meta?.terminal_output)].filter(Boolean))].join("\n");
+    const delta = diagnostic(update._meta?.terminal_output_delta);
+    const shownOutput = [output !== previous?.output ? output : "", delta].filter(Boolean).join("\n");
+    if (id) calls.set(key, { tool, started, input, locations, output });
+    const metadataChanged = ["title", "name", "kind"].some((field) => tool[field] !== previous?.tool[field]);
+    if (initial || statusChanged || metadataChanged || input !== previous?.input || shownOutput || locations.join("\n") !== previous?.locations.join("\n")) {
+      emit({
+        type: initial ? "tool_call" : "tool_update",
+        title: logText(tool.title ?? tool.name ?? "Ferramenta ACP"),
+        name: tool.name == null ? undefined : logText(tool.name),
+        kind: tool.kind == null ? undefined : logText(tool.kind),
+        toolCallId: id == null ? undefined : logText(id),
+        status: tool.status,
+        subject: toolSubject(tool, locations),
+        durationMs: terminal && statusChanged ? Math.round(now - started) : undefined,
+        locations: initial || statusChanged || locations.join("\n") !== previous?.locations.join("\n") ? locations : [],
+        input: input !== previous?.input ? input : "",
+        output: clip(shownOutput, 5500),
+      });
+    }
+    const previousContent = Array.isArray(previous?.tool.content) ? previous.tool.content : [];
+    for (const item of content) {
+      if (item.type === "diff" && typeof item.path === "string" &&
+          !previousContent.some((old) => old.type === "diff" && old.path === item.path &&
+            old.oldText === item.oldText && old.newText === item.newText)) {
+        reportDiff(item.path, item.oldText, item.newText, "ACP", id);
+      }
+    }
+  };
 }

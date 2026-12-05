@@ -26,6 +26,14 @@ antes de ler a issue. Aprove as fases planner, builder, reviewer, shipper e
 supervisor e escolha um modelo por fase, salvo quando `--model` estiver definido.
 
 A página reúne permissões ACP, mensagens ao agente, logs e métricas por fase.
+Expanda uma chamada em **Ferramentas** para consultar comandos, parâmetros,
+arquivos e saída quando o adaptador disponibilizar esses dados. O evento de
+conclusão mostra o status e o tempo observado pelo cliente.
+Em **Arquivos**, expanda o diff unificado para ver as linhas adicionadas e
+removidas. O cliente usa os diffs do ACP e compara o worktree Git durante a
+execução para registrar também alterações feitas por comandos. A prévia tem
+limite de 11.000 caracteres por arquivo. Arquivos binários ou grandes geram
+um evento com a indicação de que a prévia está indisponível.
 Ao fim do planner, o console abre um HTML temporário no Lavish Editor com o plano
 e sugestões de skills.sh baseadas na issue. Enfileire decisões e observações e
 use **Send & End** para concluir. Antes de pedir a confirmação da fase seguinte,
@@ -101,7 +109,7 @@ node skills/acp-client/scripts/acp_client.mjs \
 
 - **Terminal (TTY):** enquanto o turno roda, qualquer linha digitada vira mensagem — enfileirada e entregue ao fim do turno (estilo Zed). `stop` envia `session/cancel` imediatamente.
 - **`--ui lavish`:** abre console HTML em tmpdir via `npx -y lavish-axi` com status ao vivo do agente; o usuário fala pela **Conversation panel** do Lavish e o client consome via `lavish-axi poll` supervisionado (um poll por vez, sem detached). Feedback vira steering na mesma fila. O campo continua disponível em TTY em paralelo.
-- **`--json`:** eventos `{type:"agent_text"|"thought"|"tool_call"|"tool_update"|"plan"|"permission"|"steer"|"status"}` e final `{type:"result", sessionId, stopReason}` — para o macro consumir.
+- **`--json`:** eventos `{type:"agent_text"|"thought"|"tool_call"|"tool_update"|"file_diff"|"plan"|"permission"|"steer"|"status"}` e final `{type:"result", sessionId, stopReason}` — para o macro consumir. Use `toolCallId` para correlacionar as chamadas, atualizações e diffs enviados pelo ACP. Cada `file_diff` inclui `path`, `action`, `source` e `patch`.
 
 ## Para macros (builder/planner)
 

@@ -129,6 +129,11 @@ progress::-webkit-progress-value { background: var(--green); }
 .log-level.tool { color: #f6c5d2; background: #3e2430; }
 .log-level.warn { color: #efd098; background: #382e22; }
 .log-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-text summary { cursor: pointer; }
+.log-detail { margin: 6px 0 0; padding: 6px 8px; background: #101410; font: inherit; white-space: pre-wrap; }
+.diff-header { color: #b9c8e3; }
+.diff-add { color: #a9e0b5; }
+.diff-remove { color: #ffb1af; }
 .log-footer { border-top: 1px solid var(--soft-line); color: var(--muted); padding: 10px 15px; }
 .empty { color: var(--muted); padding: 15px 0; display: block !important; }
 .site-footer { display: flex; justify-content: space-between; gap: 14px; padding: 19px 0 43px; color: var(--muted); overflow-wrap: anywhere; }
