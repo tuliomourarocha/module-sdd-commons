@@ -185,3 +185,55 @@ test("correção na entrega devolve o fluxo ao review sem repetir o shipper", as
   assert.equal(runs, 1);
   assert.deepEqual(result, { rewind: true });
 });
+
+test("a entrega commita só os arquivos do processo e ignora os demais pendentes", { skip: process.platform === "win32", timeout: 15000 }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "sdd-scope-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cwd = path.join(dir, "project");
+  const bin = path.join(dir, "bin");
+  await mkdir(bin);
+  await mkdir(cwd);
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trimEnd();
+  git("init", "-b", "develop");
+  git("init", "--bare", path.join(dir, "origin.git"));
+  git("config", "user.email", "tester@example.com");
+  git("config", "user.name", "Tester");
+  git("remote", "add", "origin", path.join(dir, "origin.git"));
+  for (const name of ["app.txt", "removido.txt", "outro.txt"]) await writeFile(path.join(cwd, name), "original\n");
+  git("add", ".");
+  git("commit", "-m", "initial");
+  git("push", "-u", "origin", "develop");
+  const baseline = git("rev-parse", "HEAD");
+  await writeFile(path.join(bin, "gh"), `#!/bin/sh
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "pr view") echo '{"number":1,"url":"https://github.com/example/project/pull/1","baseRefName":"develop"}' ;;
+  "pr checks") echo '[{"name":"tests","bucket":"pass"}]' ;;
+  "issue view") echo '{"number":1,"title":"Entregar","state":"CLOSED"}' ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o700 });
+
+  // pendências alheias: modificada, já staged e não rastreada
+  await writeFile(path.join(cwd, "outro.txt"), "alheio\n");
+  await writeFile(path.join(cwd, "staged.txt"), "alheio\n");
+  git("add", "staged.txt");
+  await writeFile(path.join(cwd, "rascunho.txt"), "alheio\n");
+  // alterações do processo: modificação, arquivo novo com colchetes e remoção staged
+  await writeFile(path.join(cwd, "app.txt"), "implementação\n");
+  await writeFile(path.join(cwd, "[id].txt"), "novo\n");
+  git("rm", "-q", "removido.txt");
+
+  const result = spawnSync("python3", [hook, "--run", "--repo", cwd, "--issue", "1",
+    "--delivery-from", baseline, "--context-file", "-", "--fail-on-ci"], {
+    cwd, encoding: "utf8", timeout: 10000,
+    input: JSON.stringify({ files: ["app.txt", "[id].txt", "removido.txt", "inexistente.txt"] }),
+    env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, SDD_GITHUB_PROJECT: "" },
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /SDD_DELIVERY_VERIFIED/);
+  assert.deepEqual(git("diff", "--name-status", baseline, "HEAD").split("\n").sort(),
+    ["A\t[id].txt", "D\tremovido.txt", "M\tapp.txt"]);
+  assert.deepEqual(git("status", "--porcelain", "--", ".", ":(exclude).planning").split("\n").sort(),
+    [" M outro.txt", "?? rascunho.txt", "A  staged.txt"]);
+});

@@ -24,6 +24,8 @@ O que faz (determinístico, sem LLM):
     branch nova e a develop local é realinhada a `origin/<base>`. NUNCA push direto na
     develop/main (push/PR bloqueados se a branch final for a base). Commit
     conventional, push
+  - Escopo: com `--files` (ou `files` no contexto), status/add/commit/verificação valem só
+    para esses arquivos — outros pendentes ficam no worktree/index, sem bloquear a entrega
   - PR: `gh pr create --base <pr_base> --head <branch>` (develop, nunca main por
     default) ou atualiza se já existe (corrige a base se divergente); `gh pr checks`
     para CI
@@ -61,6 +63,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -105,16 +108,68 @@ def get_git_branch(repo: Path) -> str:
 DELIVERY_PATHS = [".", ":(exclude).planning/**", ":(exclude).opencode/hooks/hook-audit.jsonl"]
 
 
-def get_git_status(repo: Path, delivery: bool = False) -> dict[str, Any]:
-    paths = ["--", *DELIVERY_PATHS] if delivery else []
-    code, out, _ = run(["git", "status", "--porcelain", *paths], cwd=repo)
+# ── Escopo do processo — só os arquivos que a squad alterou entram na entrega ──
+# `scope=None`: escopo não informado (comportamento amplo). Lista (mesmo vazia): só ela.
+def changed_files(repo: Path) -> list[tuple[str, str]]:
+    """(status XY, caminho relativo à raiz do repo) de tudo que está pendente."""
+    code, out, err = run(["git", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], cwd=repo)
+    if code != 0:
+        raise RuntimeError(f"git status falhou: {err}")
+    return [(entry[:2], entry[3:]) for entry in out.split("\0") if entry]
+
+def normalize_scope(repo: Path, files: list[str]) -> list[str]:
+    """Caminhos relativos à raiz do repo; descarta o que está fora dele e o estado local da squad."""
+    code, out, _ = run(["git", "rev-parse", "--show-toplevel"], cwd=repo)
+    root = Path(out.strip() if code == 0 else repo).resolve()
+    scope: list[str] = []
+    for item in files:
+        path = Path(str(item))
+        if path.is_absolute():
+            try:
+                path = path.parent.resolve().joinpath(path.name).relative_to(root)
+            except ValueError:
+                continue
+        name = path.as_posix()
+        if name in (".", "") or name.startswith(("../", ".planning/")) or name == ".opencode/hooks/hook-audit.jsonl":
+            continue
+        scope.append(name)
+    return list(dict.fromkeys(scope))
+
+def scope_specs(files: list[str]) -> list[str]:
+    return [f":(top,literal){name}" for name in files]
+
+def snapshot_worktree(repo: Path) -> dict[str, str]:
+    """Impressão digital de cada arquivo pendente — compara antes/depois do builder."""
+    code, out, _ = run(["git", "rev-parse", "--show-toplevel"], cwd=repo)
+    root = Path(out.strip() if code == 0 else repo)
+    snapshot: dict[str, str] = {}
+    for status, name in changed_files(repo):
+        target = root / name
+        try:
+            data = os.readlink(target).encode() if target.is_symlink() else target.read_bytes()
+            snapshot[name] = hashlib.sha256(data).hexdigest()
+        except OSError:
+            snapshot[name] = status
+    return snapshot
+
+def get_git_status(repo: Path, delivery: bool = False, scope: list[str] | None = None) -> dict[str, Any]:
+    code4, log, _ = run(["git", "log", "--oneline", "-5"], cwd=repo)
+    if scope is not None and not scope:
+        return {"porcelain": "", "diff_stat": "", "diff_names": [], "log": log.strip(),
+                "branch": get_git_branch(repo), "has_changes": False}
+    specs = scope_specs(scope) if scope is not None else DELIVERY_PATHS if delivery else []
+    paths = ["--", *specs] if specs else []
+    code, out, _ = run(["git", "status", "--porcelain", "--untracked-files=all", *paths], cwd=repo)
     code2, diff_stat, _ = run(["git", "diff", "--stat", "HEAD", *paths], cwd=repo)
     code3, diff_names, _ = run(["git", "diff", "--name-only", "HEAD", *paths], cwd=repo)
-    code4, log, _ = run(["git", "log", "--oneline", "-5"], cwd=repo)
+    names = [l.strip() for l in diff_names.splitlines() if l.strip()]
+    if scope is not None:
+        # arquivos novos não aparecem no `git diff HEAD`
+        names += [l[3:] for l in out.splitlines() if l.startswith("??")]
     return {
         "porcelain": out.strip(),
         "diff_stat": diff_stat.strip(),
-        "diff_names": [l.strip() for l in diff_names.splitlines() if l.strip()],
+        "diff_names": names,
         "log": log.strip(),
         "branch": get_git_branch(repo),
         "has_changes": bool(out.strip() or diff_stat.strip()),
@@ -180,7 +235,7 @@ def _ahead_behind(repo: Path, left: str, right: str) -> tuple[int, int]:
         return int(parts[0]), int(parts[1])
     return -1, -1
 
-def prepare_feature_branch(repo: Path, base: str, commit_msg: str, dry_run: bool, delivery_from: str = "", resume_branch: str = "") -> dict[str, Any]:
+def prepare_feature_branch(repo: Path, base: str, commit_msg: str, dry_run: bool, delivery_from: str = "", resume_branch: str = "", scope: list[str] | None = None) -> dict[str, Any]:
     """SEMPRE: baixa a `<base>` (develop), atualiza-a e cria branch de trabalho A PARTIR
     DELA antes de commitar e fazer push — nunca push direto na `<base>`/main.
 
@@ -226,7 +281,7 @@ def prepare_feature_branch(repo: Path, base: str, commit_msg: str, dry_run: bool
         res["notes"].append(f"branch `{cur}` retomada com os commits desta entrega")
         return res
 
-    info = get_git_status(repo, delivery)
+    info = get_git_status(repo, delivery, scope)
     start_point = origin_tip
     if delivery and info["has_changes"]:
         code, own_commits, _ = run(["git", "rev-list", "-1", "HEAD", "--not", delivery_from, origin_tip], cwd=repo)
@@ -501,8 +556,20 @@ def generate_state(repo: Path, git_info: dict[str, Any], context: dict[str, Any]
     lines.append(f"_Atualizado por `hooks/shipper.py` em {now}_")
     return "\n".join(lines)
 
-def do_git_commit(repo: Path, message: str, dry_run: bool, delivery: bool = False) -> tuple[bool, str]:
-    paths = ["--", *DELIVERY_PATHS] if delivery else []
+def do_git_commit(repo: Path, message: str, dry_run: bool, delivery: bool = False, scope: list[str] | None = None) -> tuple[bool, str]:
+    if scope is None:
+        specs = add_specs = DELIVERY_PATHS if delivery else []
+    else:
+        try:
+            pending = [(status, name) for status, name in changed_files(repo) if name in set(scope)]
+        except RuntimeError as error:
+            return False, str(error)
+        if not pending:
+            return True, "sem alterações do processo para commit"
+        specs = scope_specs([name for _, name in pending])
+        # remoção já staged não casa com `git add`; entra direto pelo commit
+        add_specs = scope_specs([name for status, name in pending if status[1] != " "])
+    paths = ["--", *specs] if specs else []
     code, out, err = run(["git", "status", "--porcelain", *paths], cwd=repo)
     if code != 0:
         return False, f"git status falhou: {err}"
@@ -511,16 +578,17 @@ def do_git_commit(repo: Path, message: str, dry_run: bool, delivery: bool = Fals
     if dry_run:
         return True, f"dry-run: commit não executado ({message})"
     # add
-    code, out, err = run(["git", "add", "-A", *paths], cwd=repo)
-    if code != 0:
-        return False, f"git add falhou: {err or out}"
+    if scope is None or add_specs:
+        code, out, err = run(["git", "add", "-A", *(["--", *add_specs] if add_specs else [])], cwd=repo)
+        if code != 0:
+            return False, f"git add falhou: {err or out}"
     # commit — se já tem staged?
     code, out, err = run(["git", "diff", "--cached", "--name-only", *paths], cwd=repo)
     if code != 0:
         return False, f"git diff --cached falhou: {err}"
     if not out.strip():
         return True, "nada staged após add"
-    commit_paths = ["--only", *paths] if delivery else []
+    commit_paths = ["--only", *paths] if delivery or scope is not None else []
     code, out, err = run(["git", "commit", "-m", message, *commit_paths], cwd=repo)
     if code != 0:
         # pode ser "nothing to commit"
@@ -542,10 +610,13 @@ def do_git_push(repo: Path, branch: str, dry_run: bool) -> tuple[bool, str]:
     return True, out.strip()[:500]
 
 
-def delivery_head(repo: Path, start: str, branch: str, base: str) -> str:
+def delivery_head(repo: Path, start: str, branch: str, base: str, scope: list[str] | None = None) -> str:
     if branch in (base, "develop", "main", "master", "HEAD"):
         raise RuntimeError(f"branch de entrega inválida: {branch}")
-    code, pending, err = run(["git", "status", "--porcelain", "--untracked-files=all", "--", *DELIVERY_PATHS], cwd=repo)
+    code, pending, err = 0, "", ""
+    if scope is None or scope:
+        specs = DELIVERY_PATHS if scope is None else scope_specs(scope)
+        code, pending, err = run(["git", "status", "--porcelain", "--untracked-files=all", "--", *specs], cwd=repo)
     if code != 0 or pending.strip():
         raise RuntimeError(f"arquivos da entrega pendentes após o commit: {err or pending}")
     code, diff, err = run(["git", "log", "-1", "--format=%H", "HEAD", "--not", start, f"refs/remotes/origin/{base}", "--", *DELIVERY_PATHS], cwd=repo)
@@ -968,6 +1039,8 @@ def main():
     parser.add_argument("--fail-on-issue", action="store_true", help="Exit 2 se sync de issue falhar (por padrão falha é visível mas não bloqueante)")
     parser.add_argument("--delivery-from", default="", help="Exige commit posterior ao HEAD informado e confirma o SHA publicado em origin")
     parser.add_argument("--resume-branch", default="", help="Retoma a branch de trabalho da entrega anterior")
+    parser.add_argument("--files", nargs="*", action="extend", default=None, help="Arquivos do processo: só eles são commitados; os demais pendentes ficam intocados (também via `files` no context)")
+    parser.add_argument("--snapshot", action="store_true", help="Imprime a impressão digital dos arquivos pendentes (JSON) e sai")
     args = parser.parse_args()
 
     repo = Path(args.repo).resolve()
@@ -978,11 +1051,22 @@ def main():
         print(f"⚠️ Não é repo git: {repo}", file=sys.stderr)
         sys.exit(1)
 
+    if args.snapshot:
+        print(json.dumps(snapshot_worktree(repo)))
+        sys.exit(0)
+
     delivery = bool(args.delivery_from)
     if delivery and (args.dry_run or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", args.delivery_from)
                      or run(["git", "cat-file", "-e", f"{args.delivery_from}^{{commit}}"], cwd=repo)[0] != 0):
         parser.error("--delivery-from exige o SHA de um commit local e é incompatível com --dry-run")
-    git_info = get_git_status(repo, delivery)
+    context = load_context(args.context_file) if args.context_file else {}
+    files = args.files if args.files is not None else context.get("files")
+    scope = normalize_scope(repo, files) if isinstance(files, list) else None
+    if scope is not None:
+        outside = [name for _, name in changed_files(repo) if name not in set(scope) and not name.startswith(".planning/")]
+        if outside:
+            print(f"ℹ️ Fora do processo, não serão commitados ({len(outside)}): {', '.join(outside[:20])}{' …' if len(outside) > 20 else ''}")
+    git_info = get_git_status(repo, delivery, scope)
     if delivery and not git_info["has_changes"]:
         code, new_commits, err = run(["git", "rev-list", "-1", "HEAD", "--not", args.delivery_from, "--", *DELIVERY_PATHS], cwd=repo)
         if code != 0 or not new_commits.strip():
@@ -991,7 +1075,6 @@ def main():
     if delivery and not gh_auth_ok(repo)[0]:
         print("❌ GitHub CLI sem autenticação para abrir PR e sincronizar a issue. Verifique `gh auth status`.")
         sys.exit(2)
-    context = load_context(args.context_file) if args.context_file else {}
 
     # commit message
     commit_msg = args.commit_msg.strip()
@@ -1015,13 +1098,13 @@ def main():
     pr_base, pr_base_note = determine_pr_base(repo, args.pr_base)
     if pr_base_note:
         print(f"⚠️ PR base: {pr_base_note}")
-    branch_prep = prepare_feature_branch(repo, pr_base, commit_msg, args.dry_run, args.delivery_from, args.resume_branch)
+    branch_prep = prepare_feature_branch(repo, pr_base, commit_msg, args.dry_run, args.delivery_from, args.resume_branch, scope)
     for note in branch_prep["notes"]:
         print(f"ℹ️ Branch: {note}")
     if branch_prep["created"]:
         print(f"✅ Branch: `{branch_prep['branch']}` criada de `origin/{pr_base}` (atualizada)")
     if branch_prep["branch"] != git_info.get("branch"):
-        git_info = get_git_status(repo, delivery)
+        git_info = get_git_status(repo, delivery, scope)
 
     # Push/PR bloqueados se a branch final ainda for a base — shipper NUNCA envia a develop/main direto
     branch = branch_prep["branch"]
@@ -1034,13 +1117,13 @@ def main():
         print(f"SDD_DELIVERY_BRANCH {branch}", flush=True)
 
     # 1. Git commit
-    commit_ok, commit_msg_out = do_git_commit(repo, commit_msg, args.dry_run, delivery)
+    commit_ok, commit_msg_out = do_git_commit(repo, commit_msg, args.dry_run, delivery, scope)
     print(f"{'✅' if commit_ok else '❌'} Git commit: {commit_msg_out}")
     if delivery:
         if not commit_ok:
             sys.exit(2)
         try:
-            head = delivery_head(repo, args.delivery_from, branch, pr_base)
+            head = delivery_head(repo, args.delivery_from, branch, pr_base, scope)
         except RuntimeError as error:
             print(f"❌ Git commit: {error}")
             sys.exit(2)

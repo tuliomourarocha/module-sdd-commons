@@ -309,7 +309,7 @@ Instruções para builder (fix):
 - Foque apenas nos checks/jobs falhados listados acima; não reescreva arquivos que passaram.
 - Reproduza local: `gh pr checks` e `gh run view --log-failed` (ou leia CI_REPORT.md)
 - Verifique: workflow em `.github/workflows/`, testes (`npm run test`), build (`npm run build`), lint/typecheck.
-- Após correção: `git add -A && git commit -m "fix: corrige CI #{state.get('pr_number')} — <motivo>" && git push`
+- Após correção: `git add -- <arquivos da correção> && git commit -m "fix: corrige CI #{state.get('pr_number')} — <motivo>" && git push`
 - Não crie novos artefatos .planning/PRD etc.; apenas código-fonte.
 - Máx 1 fix por iteração; commit pequeno e focado.
 """.strip()

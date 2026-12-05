@@ -39,6 +39,33 @@ const SHIPPER_REPO = process.env.SHIPPER_REPO ?? "tuliomourarocha/module-sdd-com
 const HOOK_MARK = "⟐ hook ✓ shipper";
 let hasRun = false;
 
+// Escopo da entrega: arquivos que mudaram enquanto o builder trabalhava.
+let scope: Set<string> | null = null;
+let baseline: Record<string, string> | null = null;
+
+async function snapshot($: any, directory: string): Promise<Record<string, string> | null> {
+  for (const hook of [`${directory}/.opencode/hooks/shipper.py`, `${directory}/hooks/shipper.py`]) {
+    const result = await $`python3 ${hook} --snapshot --repo ${directory}`.nothrow().quiet();
+    if (result.exitCode !== 0) continue;
+    try {
+      return JSON.parse(result.stdout.toString());
+    } catch {}
+  }
+  return null;
+}
+
+async function collectScope($: any, directory: string) {
+  if (!baseline) return;
+  const current = await snapshot($, directory);
+  if (!current) return;
+  scope ??= new Set();
+  for (const [file, hash] of Object.entries(current)) {
+    if (baseline[file] !== hash) scope.add(file);
+  }
+}
+
+const agentOf = (args: any): string => args?.subagent_type ?? args?.agent ?? args?.subagent ?? "";
+
 function appendHookMarker(output: any, text: string) {
   if (process.env.OBSERVABILITY_VISIBILITY === "0") return;
   if (!output || typeof output.output !== "string") return;
@@ -116,7 +143,9 @@ async function runShipper($: any, directory: string, client: any, trigger: strin
 
   const start = Date.now();
   const PR_BASE = process.env.SDD_PR_BASE ?? "develop"; // PR/branch de base — develop por padrão (nunca main)
-  const result = await $`python3 ${hook} --run --repo ${directory} --repo-slug ${SHIPPER_REPO} --pr-base ${PR_BASE} 2>&1`.nothrow().quiet();
+  await collectScope($, directory);
+  const files = scope ? ["--files", ...scope] : [];
+  const result = await $`python3 ${hook} --run --repo ${directory} --repo-slug ${SHIPPER_REPO} --pr-base ${PR_BASE} ${files} 2>&1`.nothrow().quiet();
   const out: string = result.stdout?.toString() ?? "";
   const err: string = result.stderr?.toString() ?? "";
   const exitCode: number = result.exitCode ?? 0;
@@ -235,10 +264,21 @@ async function runShipper($: any, directory: string, client: any, trigger: strin
 export const ShipperPlugin: Plugin = async ({ $, directory, client }) => {
   if (process.env.SDD_ACP_MANAGES_SHIPPER === "1") return {};
   return {
+    "tool.execute.before": async (input: any, output: any) => {
+      if (input?.tool === "task" && agentOf(output?.args) === "builder") {
+        // builder repetido (correção) mantém o escopo já acumulado
+        await collectScope($, directory);
+        baseline = await snapshot($, directory);
+      }
+    },
     "tool.execute.after": async (input: any, output: any) => {
       const tool: string = input?.tool ?? output?.tool ?? input?.name ?? "";
       const args = output?.args ?? input?.args ?? {};
       try {
+        if (tool === "task" && agentOf(args) === "builder") {
+          await collectScope($, directory);
+          baseline = null;
+        }
         // Trigger 1: task reviewer completa — próximo é shipper, então hook assume
         if (tool === "task") {
           const agent = args?.agent ?? args?.subagent ?? input?.args?.agent ?? "";

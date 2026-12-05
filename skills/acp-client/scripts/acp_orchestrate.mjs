@@ -193,7 +193,7 @@ async function finishCancelledPrompt(response) {
 }
 
 // ------------------------------------------------------------------- run de fase via ACP
-async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, selectEffort, onModel, rolePrompt, task, prevContext, metrics, renderer, mcpServer, reportMcp, rtk, confirmRtk, skillsPrompt }) {
+async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, selectEffort, onModel, rolePrompt, task, prevContext, metrics, renderer, mcpServer, reportMcp, rtk, confirmRtk, skillsPrompt, onChange }) {
   const toolCalls = new Map();
   const uniqueSession = tools.size;
   const usage = new SessionUsage();
@@ -209,7 +209,7 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
     input.log(status === "falhou" ? "warn" : "tool", `${marker} · ${status} · ${command}`);
   }, warn) : null;
   const emit = (event) => renderer.emit(event);
-  const files = await observeDiffs(cwd, emit);
+  const files = await observeDiffs(cwd, emit, onChange);
   const logTool = createToolLogger(emit, files.report);
   const child = spawn(preset.command, preset.args, {
     cwd, env: { ...audit?.env, ...env, PATH: audit?.env.PATH ?? env.PATH, SDD_ACP_MANAGES_SHIPPER: "1" }, stdio: ["pipe", "pipe", "pipe"],
@@ -647,6 +647,8 @@ async function main() {
         rolePrompt, task, prevContext: context, metrics, renderer: makeRenderer(role), mcpServer: integrations.mcpServer,
         rtk: integrations.rtk, confirmRtk,
         skillsPrompt,
+        // O que o builder alterar é o escopo da entrega; o resto do worktree não é commitado.
+        onChange: role === "builder" ? (file) => { if (!delivery.files.includes(file)) delivery.files.push(file); } : undefined,
         reportMcp: (status) => {
           mcpStatus = { ...mcpStatus, status, role };
           if (status === "connected") input.log("tool", `CodeGraph · conexão MCP verificada · ${role}`);
@@ -654,6 +656,7 @@ async function main() {
           publish();
         },
       });
+      checkpoint();
       if (result.stopReason !== "cancelled") return result;
       statuses[role] = "waiting";
       checkpoint();
@@ -716,7 +719,10 @@ async function main() {
             if (!(await askYN(`Iniciar o agente ${role}?`, "s", ROLE_DESC[role]))) return null;
             phaseApproved = true;
           }
-          const context = [contextFor(), previous && `=== RETOMADA ===\n${previous}`].filter(Boolean).join("\n\n");
+          const scope = (role === "reviewer" || role === "shipper") &&
+            `=== ARQUIVOS DESTA ENTREGA ===\n${delivery.files.join("\n") || "(nenhum)"}\n` +
+            "Somente eles serão commitados. Outros arquivos pendentes no worktree não pertencem a esta issue: ignore-os, eles não são bloqueio.";
+          const context = [contextFor(), scope, previous && `=== RETOMADA ===\n${previous}`].filter(Boolean).join("\n\n");
           if (role !== "shipper" || !shipperReady) {
             const result = await runAgent(role, context);
             if (!result) return null;

@@ -111,7 +111,7 @@ async function committedText(root, head, file) {
   return data ? asText(data) : unavailable(blob);
 }
 
-export async function observeDiffs(cwd, emit) {
+export async function observeDiffs(cwd, emit, onChange) {
   const resolvedCwd = await fs.realpath(cwd).catch(() => cwd);
   const gitRoot = await git(cwd, ["rev-parse", "--show-toplevel"]);
   const root = gitRoot ? await fs.realpath(gitRoot.toString().replace(/\n$/, "")).catch(() => null) : null;
@@ -155,6 +155,8 @@ export async function observeDiffs(cwd, emit) {
           previous.files.has(file) ? previous.files.get(file) : committedText(root, previous.head, file),
           current.files.has(file) ? current.files.get(file) : workingText(root, file),
         ]), (file, [before, after]) => {
+          // Só o worktree prova a mudança; diffs anunciados por tools podem ter sido recusados.
+          if (before !== after && !(before?.signature && before.signature === after?.signature)) onChange?.(file);
           report(path.join(root, file), before, after, "worktree");
         });
       }

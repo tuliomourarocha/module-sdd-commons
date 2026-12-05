@@ -8,7 +8,7 @@ function git(cwd, args) {
 }
 
 export function deliveryStart(cwd) {
-  return { from: git(cwd, ["rev-parse", "--verify", "HEAD"]), branch: "" };
+  return { from: git(cwd, ["rev-parse", "--verify", "HEAD"]), branch: "", files: [] };
 }
 
 function runHook(file, args, context, { cwd, env, onLine }) {
@@ -58,7 +58,7 @@ export async function runDelivery({ root, cwd, issue, delivery, outputs, report,
     "--commit-msg", `feat: ${issue.title.replace(/\s+/g, " ").slice(0, 100)}`];
   if (delivery.branch) args.push("--resume-branch", delivery.branch);
   const exitCode = await runHook(path.join(root, "hooks", "shipper.py"), args, {
-    plan: outputs.planner, summary: outputs.builder, review: outputs.reviewer,
+    plan: outputs.planner, summary: outputs.builder, review: outputs.reviewer, files: delivery.files,
   }, { cwd, env, onLine });
   const details = lines.slice(-32).join("\n").slice(-8000);
   if (exitCode !== 0 || !verified || verified.branch !== current() || verified.commit !== git(cwd, ["rev-parse", "--verify", "HEAD"])) {

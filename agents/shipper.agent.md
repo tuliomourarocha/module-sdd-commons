@@ -76,7 +76,7 @@ Recebe `context: {PRD.md, PLAN.md, resumo, parecer}` **em memória** injetado pe
 
 ### 1. Delegar ao hook primeiro (determinístico)
 ```bash
-python3 hooks/shipper.py --run --repo . --repo-slug tuliomourarocha/module-sdd-commons --context-file /tmp/context.json
+python3 hooks/shipper.py --run --repo . --repo-slug tuliomourarocha/module-sdd-commons --context-file /tmp/context.json --files <arquivo1> <arquivo2>
 # ou sem context-file se já houver HANDOFF minimal
 ```
 - Se `hooks/shipper.py` já rodou via `plugins/shipper.ts` (ver log `shipper` hook), pule para passo 2.
@@ -113,6 +113,7 @@ python3 hooks/shipper.py --run --repo . --repo-slug tuliomourarocha/module-sdd-c
 
 ## Rules
 - **GitHub = skill primeiro + gate de auth + só encerrar:** todo acesso a issues (auth, leitura, `close-issue`) exige a skill `github-cli` (descoberta via `find-skills`) carregada antes e o **gate `gh auth status` rodado antes do primeiro comando** — falhou (`gh auth login`) → pendência, zero operações; use `gh`/`sdd_backlog.py`, nunca API crua improvisada. **Proibido criar** issues/labels/milestones (papel do planner) e delete/lock (humano).
+- **Só arquivos do processo:** ao executar o hook, passe `--files <arquivos alterados nesta issue>` (lista do resumo do builder). Nunca `git add -A`/`git add .`; outros arquivos pendentes são ignorados e não bloqueiam a entrega.
 - **Hook first:** nunca faça `git commit`/`gh pr create` manualmente se `hooks/shipper.py` já fez — apenas complemente STATE/HANDOFF.
 - Nunca `vercel deploy --prod` sem aprovação humana.
 - Nunca hardcodar secrets.
