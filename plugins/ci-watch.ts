@@ -17,7 +17,7 @@
  *
  * Orquestração (single harness run):
  *   - polling via `hooks/ci_watch.py --run --wait --timeout 600 --interval 30` (bloqueante, até pass/fail)
- *   - exit 0 = CI verde → done → supervisor (mesma sessão harness)
+ *   - exit 0 = CI verde → done (mesma sessão harness)
  *   - exit 2 = CI falhou → throw `🚨 CI_FAILED_NEEDS_FIX` → harness (mesma run) escala para `task builder` com contexto HANDOFF/STATE (max 2)
  *   - exit 3 = CI pending timeout → warn, harness aguarda re-poll sem encerrar (não loopa imediatamente)
  *   - exit 1 = infra/unknown → warn, notifica para verificar `gh auth`
@@ -33,7 +33,7 @@
 
 import type { Plugin } from "@opencode-ai/plugin";
 
-const CI_REPO = process.env.SHIPPER_REPO ?? process.env.CI_REPO ?? process.env.SUPERVISOR_REPO ?? "tuliomourarocha/module-sdd-commons";
+const CI_REPO = process.env.SHIPPER_REPO ?? process.env.CI_REPO ?? "tuliomourarocha/module-sdd-commons";
 const DEFAULT_TIMEOUT = parseInt(process.env.CI_WATCH_TIMEOUT ?? "600", 10);
 const DEFAULT_INTERVAL = parseInt(process.env.CI_WATCH_INTERVAL ?? "30", 10);
 const MAX_RETRIES = parseInt(process.env.CI_WATCH_MAX_RETRIES ?? "2", 10);
@@ -258,9 +258,9 @@ async function runCIWatch($: any, directory: string, client: any, trigger: strin
   }
 
   if (exitCode === 0) {
-    // CI verde — sucesso, vai para supervisor
+    // CI verde — sucesso
     await client.app.log({
-      body: { service: "ci-watch", level: "info", message: `✅ CI verde — PR pronto. Supervisor será acionado em seguida.` },
+      body: { service: "ci-watch", level: "info", message: `✅ CI verde — PR pronto.` },
     });
     appendHookMarker(output, `${HOOK_MARK} — pass (CI verde, ${duration}ms, trigger ${trigger})`);
     // Reseta retries ao suceder (opcional)

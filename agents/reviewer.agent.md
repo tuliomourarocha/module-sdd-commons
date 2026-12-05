@@ -43,7 +43,7 @@ Revisa **arquitetura e qualidade de software**, não guard rails. Lint, typechec
   - Arquitetura de tipos (sem rodar tsc), `no any` como princípio → `typescript`
   - Padrões App Router, Server/Client, composição → `nextjs app router react`
   - Aderência a diagramas do PLAN → `mermaid diagram`
-  - **Apenas escopo arquitetural** de UI: tokens como sistema, coerência design→código; NÃO roda verificação runtime (hooks/supervisor fazem) → `frontend design`
+  - **Apenas escopo arquitetural** de UI: tokens como sistema, coerência design→código; NÃO roda verificação runtime (hooks fazem) → `frontend design`
   - Auditoria arquitetural de a11y/design (consulta via `WebFetch` quando `[Front]` existe, não lint) → `web design guidelines`
 
 ## Memória e Política de Artefatos
@@ -69,7 +69,9 @@ Recebe `context: {PLAN.md, resumo de implementação, git diff}` injetado pelo h
 > Lint/format/type errors são `HIGH` nos hooks, não aqui. Se encontrar `any` ou erro de tipo por inspeção, reporte como `MED` arquitetural e referencie que hook bloqueará com `tsc`.
 
 ### 3. Reportar
-Gere **parecer de arquitetura em memória** (NÃO escreva nenhum arquivo em `.planning/**` — `permission: deny`) com lista `arquivo:linha — severidade — descrição — princípio violado`. Se zero HIGH/MED: "✅ Aprovado — arquitetura aderente". **NUNCA crie** `REVIEW.md`/`SUMMARY.md`/`VALIDATION.md`.
+Gere **parecer de arquitetura em memória** (NÃO escreva nenhum arquivo em `.planning/**` — `permission: deny`) com lista `arquivo:linha — severidade — descrição — princípio violado`. Se zero HIGH/MED: "✅ Aprovado — arquitetura aderente".
+
+A última linha é sempre o veredito: `VEREDITO: CHANGES_REQUESTED` se houver algum `HIGH` (volta ao builder para correção), senão `VEREDITO: APPROVED` (`MED`/`LOW` seguem como avisos). Bloqueio de arquitetura é achado `HIGH`; reserve a linha `BLOQUEIO:` para quando você não conseguir concluir o review. **NUNCA crie** `REVIEW.md`/`SUMMARY.md`/`VALIDATION.md`.
 
 ## Outputs (memória)
 - Parecer de arquitetura em memória (texto estruturado)

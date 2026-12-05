@@ -1,6 +1,6 @@
 # Harness — 3 Fluxos
 
-> O harness apenas delega via `task()`. Hooks (guard_rails, ci-watch, supervisor) rodam sozinhos — o harness não os chama nem espera.
+> O harness apenas delega via `task()`. Hooks (guard_rails, ci-watch) rodam sozinhos — o harness não os chama nem espera.
 
 ## Feature (padrão)
 ```
@@ -15,6 +15,12 @@ Fallback pós-hook (uma vez só): se o resultado da task mostrar `🚨 GITHUB_FA
 
 Gates humanos: após planner e após reviewer.
 
+## Bloqueios
+
+- Review com `VEREDITO: CHANGES_REQUESTED` → usuário aprova → **builder** corrige → **reviewer** revisa de novo. O shipper só roda após `APPROVED`.
+- Falha de entrega ou de CI → usuário aprova → builder → reviewer → shipper.
+- `BLOQUEIO:` do planner ou do builder → o usuário resolve e a mesma fase repete.
+
 ## Project
 ```
 planner(discover) → builder(scaffold) → planner → builder → reviewer → shipper
@@ -28,7 +34,7 @@ planner(triage) → builder(fix) → reviewer → shipper
 ## Artefatos
 - **Em disco:** apenas `.planning/STATE.md` e `.planning/HANDOFF.md` (escritos por `shipper`/hooks).
 - **Em memória:** PRD, PLAN, arch, resumo do builder, parecer do reviewer — passados adiante via `context:`.
-- Nunca criar `SUMMARY.md`, `REVIEW.md`, `VALIDATION.md`, `CI_REPORT.md` ou `SUPERVISOR_REPORT.md`.
+- Nunca criar `SUMMARY.md`, `REVIEW.md`, `VALIDATION.md` ou `CI_REPORT.md`.
 
 ## Anti-patterns
 1. Executar algo em vez de delegar (editar, rodar bash, ler/glob/grep código). Única leitura válida: `.planning/STATE.md` e `.planning/HANDOFF.md`, uma vez.

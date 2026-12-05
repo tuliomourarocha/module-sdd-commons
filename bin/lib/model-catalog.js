@@ -81,7 +81,6 @@ export const ROLE_WEIGHTS = {
   builder: { general: 0.14, coding: 0.28, instruction: 0.06, speed: 0.02, reliability: 0.05, cost: 0.45 },
   reviewer: { general: 0.22, coding: 0.24, instruction: 0.08, speed: 0.02, reliability: 0.04, cost: 0.40 },
   shipper: { general: 0.03, coding: 0.02, instruction: 0.20, speed: 0.06, reliability: 0.04, cost: 0.65 },
-  supervisor: { general: 0.18, coding: 0.10, instruction: 0.10, speed: 0.04, reliability: 0.03, cost: 0.55 },
 };
 
 export const ROLE_INFO = {
@@ -120,16 +119,9 @@ export const ROLE_INFO = {
     claude: "haiku",
     codex: "gpt-5.6-terra",
   },
-  supervisor: {
-    label: "Supervisor",
-    purpose: "auditoria e relatório longo; custo de saída pesa",
-    variant: "low",
-    claude: "haiku",
-    codex: "gpt-5.6-terra",
-  },
 };
 
-export const ROLE_ORDER = ["harness", "planner", "builder", "reviewer", "shipper", "supervisor"];
+export const ROLE_ORDER = ["harness", "planner", "builder", "reviewer", "shipper"];
 
 // Aliases do Claude Code. O valor gravado é o alias (resolvido pela conta);
 // o modelo subjacente serve só para ranking/preço de referência.
@@ -162,7 +154,6 @@ export const OPENCODE_DEFAULT_FALLBACK = {
   builder: { model: "opencode-go/claude-haiku-5-5", variant: "medium" },
   reviewer: { model: "opencode-go/claude-haiku-5-5", variant: "high" },
   shipper: { model: "opencode-go/gpt-6-luna", variant: "medium" },
-  supervisor: { model: "opencode-go/glm-5.3-flash", variant: "low" },
 };
 
 export const CLAUDE_DEFAULT_MODELS = {
@@ -171,7 +162,6 @@ export const CLAUDE_DEFAULT_MODELS = {
   builder: "sonnet",
   reviewer: "sonnet",
   shipper: "haiku",
-  supervisor: "haiku",
 };
 
 export const CODEX_DEFAULT_MODELS = {
@@ -180,7 +170,6 @@ export const CODEX_DEFAULT_MODELS = {
   builder: "gpt-5.6-sol",
   reviewer: "gpt-5.6-terra",
   shipper: "gpt-5.6-terra",
-  supervisor: "gpt-5.6-terra",
 };
 
 // Custo relativo de cota nos planos Claude/Codex (assinatura). No OpenCode o

@@ -1,4 +1,4 @@
-# Hooks Determinísticos — Guard Rails, Shipper, CI Watch & Supervisor
+# Hooks Determinísticos — Guard Rails, Shipper & CI Watch
 
 Hooks são **middlewares fora do LLM** (travas determinísticas) que interceptam, validam, formatam ou bloqueiam ações da IA no ciclo de vida da tool. Equivalente Claude Code: `PostToolUse` / `PreToolUse` / `Stop`.
 
@@ -66,31 +66,7 @@ export SDD_GITHUB_ISSUE=123          # opcional: fixa a issue do ciclo
 export SDD_GITHUB_PROJECT="SDD Backlog"  # opcional: move Status → Done no Project
 ```
 
-## 3. Supervisor — auditoria final + Issue GitHub
-
-**Trigger:** final do fluxo, após `shipper` (hook ou minimal) escrever `.planning/HANDOFF.md` / `STATE.md` ou `session.idle`.
-
-| Aspecto | Detalhe |
-|---------|---------|
-| **Script** | `hooks/supervisor.py` |
-| **Plugin OpenCode** | `plugins/supervisor.ts` → `tool.execute.after` (write HANDOFF/STATE, task shipper) + `event: session.idle` + `file.edited` HANDOFF |
-| **Claude** | `.claude/settings.json` → `hooks.Stop` (sempre) |
-| **Agente** | `agents/supervisor.agent.md` — auditor LLM com prompt fechado que julga qualitativamente o que python mediu |
-| **O que mede** | **Performance:** duração gates, arquivos/linhas, build/test pass; **Tokens/Consumo:** heurística `chars/4` ou OTEL se disponível + custo estimado; **Alucinações (heurísticas):** `file_not_found`, `broken_import`, `todo_left`, `plan_divergence` (vs imports que não resolvem, arquivos mencionados que não existem, PLAN vs entregue); **Segurança residual:** re-roda guard_rails no diff |
-| **Output** | Markdown + JSON **embarcados em `.planning/HANDOFF.md` (`<!-- SUPERVISOR:START -->`) e `.planning/STATE.md` (`<!-- SUPERVISOR_STATE:START -->`)** + **Issue criada** em `tuliomourarocha/module-sdd-commons` via `gh issue create` — **não cria `SUPERVISOR_REPORT.md`/`supervisor_metrics.json` separados** |
-| **Labels** | `supervisor`, `automated`, `hallucination` (se HIGH), `guard-rails-blocked`, `ci-failure` |
-| **Persistência** | **Single source: apenas HANDOFF/STATE** — hook atualiza esses dois via marcadores; não criar arquivos separados (bloqueado com HIGH; legado só via `SUPERVISOR_LEGACY=1`) |
-| **Harness single-run** | Supervisor roda **bloqueante** na mesma sessão harness; harness permanece vivo até audit done — não re-invocar |
-
-**Uso manual:**
-```bash
-python3 hooks/supervisor.py --dry-run --repo .  # só loga, não persiste
-python3 hooks/supervisor.py --run --repo . --repo-slug tuliomourarocha/module-sdd-commons  # atualiza HANDOFF/STATE + cria issue
-SUPERVISOR_REPO=meu/repo python3 hooks/supervisor.py --run
-# legado (opcional): SUPERVISOR_LEGACY=1 python3 hooks/supervisor.py --run --md-out .planning/SUPERVISOR_REPORT.md
-```
-
-## 4. CI Watch — verificação de CI pós-PR + loop de correção
+## 3. CI Watch — verificação de CI pós-PR + loop de correção
 
 **Trigger:** após `shipper` abrir/atualizar PR (`task shipper` completa ou `write HANDOFF.md`/`STATE.md` ou `session.idle`).
 
@@ -137,25 +113,25 @@ npx --yes github:tuliomourarocha/module-sdd-commons#main --all --target .
 ```
 
 O que cada alvo instala:
-- **OpenCode:** `.opencode/plugins/guard-rails.ts`, `shipper.ts`, `ci-watch.ts`, `supervisor.ts` (auto-load) + `.opencode/hooks/*.py` (5 scripts) + `hooks/*.py` fallback + `agents/supervisor.md`. O instalador também copia `rtk-visibility.ts` (marca `⟐ rtk ✓` em comandos reescritos pelo rtk) e `observability-visibility.ts` (marca `⟐ skill ✓` ao carregar skills, `⟐ codegraph ✓` ao consultar codegraph, e complementa a visibilidade dos hooks) — prova visível de execução no transcript dos agentes. Configura o MCP `codegraph` + índice `.codegraph/` (ver seção CodeGraph no README).
-- **Claude:** `.claude/settings.json` (hooks PostToolUse/PreToolUse/Stop + ci-watch) + `.claude/hooks/*.py` (5 scripts) + `agents/supervisor.md`
-- **Codex:** `.codex/hooks/*.py` (5 scripts) + `roles/supervisor.md`
+- **OpenCode:** `.opencode/plugins/guard-rails.ts`, `shipper.ts`, `ci-watch.ts` (auto-load) + `.opencode/hooks/*.py` (4 scripts) + `hooks/*.py` fallback. O instalador também copia `rtk-visibility.ts` (marca `⟐ rtk ✓` em comandos reescritos pelo rtk) e `observability-visibility.ts` (marca `⟐ skill ✓` ao carregar skills, `⟐ codegraph ✓` ao consultar codegraph, e complementa a visibilidade dos hooks) — prova visível de execução no transcript dos agentes. Configura o MCP `codegraph` + índice `.codegraph/` (ver seção CodeGraph no README).
+- **Claude:** `.claude/settings.json` (hooks PostToolUse/PreToolUse + ci-watch) + `.claude/hooks/*.py` (4 scripts)
+- **Codex:** `.codex/hooks/*.py` (4 scripts)
 
 Legado: `./install.sh` também copia `plugins/` e `hooks/`.
 
 ## Requisitos
 
 - `python3` (obrigatório — hooks são python)
-- Opcionais mas recomendados: `ruff`, `pyright`/`basedpyright`, `bandit`, `eslint`/`biome`, `tsc`, `gh` (para supervisor criar issue), `semgrep`
+- Opcionais mas recomendados: `ruff`, `pyright`/`basedpyright`, `bandit`, `eslint`/`biome`, `tsc`, `gh` (PR, CI e issues), `semgrep`
 - Se ausentes, hooks degradam gracefully (pulam tool, mantém secrets-scan e heurísticas)
 
 ## Fluxo Harness com Hooks (single-run, bloqueante)
 
 ```
 builder escreve arquivo → [Hook Guard Rails: python determinístico] → HIGH? bloqueia → builder corrige (max 2)
-builder → reviewer (só arquitetura) → [Hook Shipper: git/PR/HANDOFF/STATE determinístico] → [Hook CI Watch: polling CI bloqueante até conclusão, atualiza HANDOFF/STATE (CI_REPORT:START) — sem criar arquivos] → fail? → builder (com HANDOFF#CI_REPORT) → reviewer → shipper → ci-watch (max 2, mesma harness run) → [Hook Supervisor: python + agente supervisor, atualiza HANDOFF/STATE (SUPERVISOR:START) — sem criar SUPERVISOR_REPORT.md] → Issue GitHub
+builder → reviewer (só arquitetura) → [Hook Shipper: git/PR/HANDOFF/STATE determinístico] → [Hook CI Watch: polling CI bloqueante até conclusão, atualiza HANDOFF/STATE (CI_REPORT:START) — sem criar arquivos] → fail? → builder (com HANDOFF#CI_REPORT) → reviewer → shipper → ci-watch (max 2, mesma harness run) → fim
 (fallback: shipper minimal só enriquece HANDOFF/STATE se hook gerou minimal; orquestrador LangGraph opcional em hooks/ci_orchestrator.py — também HANDOFF/STATE)
-> Harness é single-run: permanece bloqueante até ci-watch (pass) + supervisor (done), sem re-invocar. Hooks atualizam HANDOFF/STATE via marcadores ao invés de criar .md separados.
+> Harness é single-run: permanece bloqueante até ci-watch (pass), sem re-invocar. Hooks atualizam HANDOFF/STATE via marcadores ao invés de criar .md separados.
 ```
 
 ### Decisão: Hook determinístico vs LangGraph — quando usar cada
@@ -187,7 +163,6 @@ Todos os hooks escrevem **log de garantia** em dois lugares para redundância:
 {"ts":"2026-09-17T21:15:05Z","hook":"shipper:github","trigger":"task:reviewer","status":"failed","fallback_required":true,"message":"GITHUB_SYNC_FAILED — issue não fechada (fallback: task shipper + skill github-cli)"}
 {"ts":"2026-09-17T21:15:06Z","hook":"ci-watch","branch":"feat/auth","pr_number":42,"status":"fail","exit_code":2,"retries":1,"message":"CI falhou"}
 {"ts":"2026-09-17T21:15:06Z","hook":"ci-orchestrator","status":"fail","retries":1,"branch":"feat/auth"}
-{"ts":"2026-09-17T21:15:08Z","hook":"supervisor","files_changed":12,"hallu_high":0,"guard_high":0,"status":"success"}
 ```
 
 **Como verificar:**
@@ -205,14 +180,13 @@ cat .opencode/hooks/hook-audit.jsonl        # mesmo audit no OpenCode
 - `shipper` Issue GitHub (`GITHUB_SYNC_FAILED` no stdout) → log `level:error` + entrada `.planning/HOOKS.log` `hook: shipper:github, status: failed, fallback_required: true` + bloco `HANDOFF.md#GITHUB_REPORT` — harness deve acionar `task shipper` minimal com skill `github-cli` para localizar e fechar a issue (não bloqueia git/PR já feitos, salvo `--fail-on-issue`)
 - `ci-watch` falha (CI fail, exit 2) → `throw 🚨 CI_FAILED_NEEDS_FIX` — harness **single-run** reinicia `task builder` com contexto extraído de `HANDOFF.md#CI_REPORT:START` + `STATE.md#CI_STATE` (max 2) → `reviewer` → `shipper` → `ci-watch` re-polla; se retries esgotados → `throw 🚨 CI_RETRIES_EXHAUSTED` → escalar humano (sem re-invocar harness)
 - `ci-watch` pending timeout (exit 3) → warn (harness permanece bloqueante, re-poll via `session.idle` sem encerrar)
-- `supervisor` crítico (hallucination HIGH) → `throw HOOK_SUPERVISOR_CRITICAL` — não bloqueia shipper (observability), mas alerta com `🚨`; harness só finaliza após `HOOKS.log` registrar `supervisor status=success|critical`
 
-> Todos os plugins usam `client.app.log(level:error)` + `writeGuaranteeLog()` + `throw` quando necessário — erro é **sempre visível** tanto no TUI (`service: guard-rails|shipper|supervisor`) quanto no arquivo `.planning/HOOKS.log` que qualquer agente pode ler via `Read`.
+> Todos os plugins usam `client.app.log(level:error)` + `writeGuaranteeLog()` + `throw` quando necessário — erro é **sempre visível** tanto no TUI (`service: guard-rails|shipper|ci-watch`) quanto no arquivo `.planning/HOOKS.log` que qualquer agente pode ler via `Read`.
 
 ## Configuração
 
 - **Desabilitar guard rails:** remover `plugins/guard-rails.ts` ou setar `fail-on=never`
-- **Mudar repo da issue:** `export SUPERVISOR_REPO=org/repo` ou `gh issue --repo`
+- **Mudar repo da issue:** `export SHIPPER_REPO=org/repo` ou `gh issue --repo`
 - **Ajustar severidade:** `python3 hooks/guard_rails.py --fail-on MED` (bloqueia também em MED)
 - **Ver logs garantia:** `cat .planning/HOOKS.log` ou `python3 -c "import json; [print(json.loads(l)['hook'], json.loads(l)['status']) for l in open('.planning/HOOKS.log')]"`
 - **Claude:** editar `.claude/settings.json` → `hooks.*` (timeout, matcher, command)

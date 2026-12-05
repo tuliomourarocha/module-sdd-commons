@@ -26,7 +26,7 @@ Por que dois modos?
     sem reescrever lógica.
 
 Arquitetura (determinístico):
-  harness (task shipper) → [hook shipper.py] → [hook ci_watch.py --wait] → exit 0 → supervisor → done
+  harness (task shipper) → [hook shipper.py] → [hook ci_watch.py --wait] → exit 0 → done
                                                          → exit 2 → harness task builder (com CI_REPORT) → task reviewer → task shipper → ci_watch novamente (retry+1) → ...
                                                          → exit 2 + retries>=max → escalar humano
 

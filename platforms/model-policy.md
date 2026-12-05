@@ -11,8 +11,8 @@ mantém a recomendação da squad.
 | Claude Code | Anthropic | Aliases `haiku`/`sonnet`/`opus`, resolvidos pela conta; o instalador pergunta por agente. |
 | Codex | OpenAI | Roteamento gravado em `.codex/sdd-harness.json`; a lista combina o catálogo OpenAI conhecido com o `model` já configurado em `~/.codex/config.toml`. |
 
-No Codex, o padrão é `planner` e `builder` em `gpt-5.6-sol`; `reviewer`, `shipper` e
-`supervisor` em `gpt-5.6-terra`; `harness` em `gpt-5.6-luna`. No OpenCode o cenário é
+No Codex, o padrão é `planner` e `builder` em `gpt-5.6-sol`; `reviewer` e `shipper`
+em `gpt-5.6-terra`; `harness` em `gpt-5.6-luna`. No OpenCode o cenário é
 o de melhor custo-benefício dentro do plano OpenCode Go. `checker` removido — guard
 rails são hooks determinísticos.
 
@@ -44,7 +44,6 @@ speed e reliability — e combina com o custo:
 | `builder` | 55% | 45% | coding e cache |
 | `reviewer` | 60% | 40% | leitura crítica e coding |
 | `shipper` | 35% | 65% | instrução e procedimento |
-| `supervisor` | 45% | 55% | saída longa e custo |
 
 Custo no OpenCode usa o preço por token (input + 3×output, aproximando uso de
 agente); no Claude/Codex assinados, usa uma classe relativa de cota. Modelos free,
@@ -63,7 +62,6 @@ lista completa (`t`) mostra todas as opções disponíveis para o usuário decid
 | `builder` | `opencode-go/claude-haiku-5-5` | `medium` | Volume alto de código com muito contexto reaproveitado — cache de $0,01/M pesa mais que o modelo bruto | $0,10 / $0,50 |
 | `reviewer` | `opencode-go/claude-haiku-5-5` | `high` | Mesmo modelo do builder com raciocínio elevado: parecer estrutural sem trocar de família | $0,10 / $0,50 |
 | `shipper` | `opencode-go/gpt-6-luna` | `medium` | Procedimento exato (hook, PR em `develop`, issue GitHub); variantes acima de `low` reduzem desvio sem custo extra | $0,10 / $0,50 |
-| `supervisor` | `opencode-go/glm-5.3-flash` | `low` | Auditoria com saída longa e repetitiva; o `low` no flash segura o preço do relatório | $0,15 / $0,50 |
 
 Ajustes que valem a pena conhecer:
 
@@ -93,7 +91,7 @@ Verificação (sem custo de LLM, no diretório do projeto):
 ```sh
 opencode debug agents | python3 -c "
 import json,sys
-roles = {'harness','planner','builder','reviewer','shipper','supervisor'}
+roles = {'harness','planner','builder','reviewer','shipper'}
 for a in json.load(sys.stdin):
     if a.get('name') in roles:
         m = a.get('model') or {}

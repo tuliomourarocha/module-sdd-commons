@@ -24,7 +24,7 @@ O que faz (determinístico, sem LLM):
    - Log de garantia: escreve em `.planning/HOOKS.log` e `.opencode/hooks/hook-audit.jsonl`
 
 Exit codes:
-  0 = CI pass (verde) — fluxo pode ir para done/supervisor
+  0 = CI pass (verde) — fluxo pode ir para done
   2 = CI fail — precisa loop correção (builder) — harness deve reiniciar builder com contexto CI_REPORT
   3 = CI pending timeout — CI ainda rodando após timeout, não conclusivo (avisar mas não loopar imediatamente)
   1 = erro de uso/infra (gh ausente, PR não encontrado, etc)
@@ -449,10 +449,10 @@ def generate_ci_report(
     md.append(f"**Tentativas polling:** {attempts} em {elapsed:.1f}s | **Retries de correção:** {retries}/{max_retries}")
     md.append("")
     if status == "pass":
-        md.append("✅ **CI verde** — pronto para supervisor / merge.")
+        md.append("✅ **CI verde** — pronto para merge.")
         md.append("")
         md.append(f"- Todos os checks concluíram com sucesso ({details})")
-        md.append("- Próximo passo: `hooks/supervisor.py` (observability) ou merge via `gh pr merge`")
+        md.append("- Próximo passo: merge via `gh pr merge`")
     elif status == "fail":
         md.append("🔴 **CI falhou** — requer loop de correção.")
         md.append("")

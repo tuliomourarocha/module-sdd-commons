@@ -2,7 +2,7 @@
  * plugins/shipper.ts — Hook determinístico para shipper (git/PR/Issues GitHub/STATE/HANDOFF)
  *
  * Conceito: middleware fora do LLM que finaliza o ciclo deterministicamente.
- * Complementa hooks/guard_rails.py (per-file) e hooks/supervisor.py (pós-shipper).
+ * Complementa hooks/guard_rails.py (per-file).
  *
  * Branch/PR: `hooks/shipper.py` SEMPRE baixa a develop (`git fetch origin <pr_base>`),
  * atualiza a develop local (ff-only) e cria a branch de trabalho A PARTIR DA DEVELOP
@@ -35,7 +35,7 @@
 
 import type { Plugin } from "@opencode-ai/plugin";
 
-const SHIPPER_REPO = process.env.SHIPPER_REPO ?? process.env.SUPERVISOR_REPO ?? "tuliomourarocha/module-sdd-commons";
+const SHIPPER_REPO = process.env.SHIPPER_REPO ?? "tuliomourarocha/module-sdd-commons";
 const HOOK_MARK = "⟐ hook ✓ shipper";
 let hasRun = false;
 

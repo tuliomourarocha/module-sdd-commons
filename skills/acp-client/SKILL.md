@@ -22,8 +22,8 @@ O console aceita `--cwd <repo>`, `--agent opencode|codex|claude`, `--model <id>`
 
 Na página, escolha o harness, decida sobre a instalação de artefatos e a limpeza
 de `.planning/` e indique a issue do GitHub. O console verifica `gh auth status`
-antes de ler a issue. Aprove as fases planner, builder, reviewer, shipper e
-supervisor e escolha um modelo por fase, salvo quando `--model` estiver definido.
+antes de ler a issue. Aprove as fases planner, builder, reviewer e shipper
+e escolha um modelo por fase, salvo quando `--model` estiver definido.
 
 A página reúne permissões ACP, mensagens ao agente, logs e métricas por fase.
 Expanda uma chamada em **Ferramentas** para consultar comandos, parâmetros,
@@ -43,8 +43,12 @@ Uma auditoria reprovada ou indisponível bloqueia a instalação. O console most
 a causa da falha e permite tentar novamente antes de iniciar o agente. As skills
 instaladas são obrigatórias nas fases seguintes e seu conteúdo segue no contexto
 do agente. Com a seleção vazia, o agente pode recorrer às
-skills locais da tarefa. O feedback do plano segue para o builder. No
-console, o feedback da auditoria pode iniciar mais um turno do supervisor.
+skills locais da tarefa. O feedback do plano segue para o builder.
+
+Se o reviewer responder `CHANGES_REQUESTED`, o console pergunta se deve acionar
+o builder; aprovada a correção, o reviewer revisa de novo. Uma falha de entrega
+segue builder → reviewer → shipper. Bloqueios do planner ou do builder voltam
+para o usuário, e a mesma fase repete.
 Harnesses com steering nativo recebem mensagens durante o turno. Os demais
 recebem a mensagem em um turno extra.
 
@@ -114,7 +118,7 @@ node skills/acp-client/scripts/acp_client.mjs \
 ## Para macros (builder/planner)
 
 1. **Uma subtask = um run** (prompt autocontido com o trecho do `PLAN.md` + arquivos-alvo). Não reutilize sessão entre subtasks diferentes; `--session` é para continuar a MESMA subtask.
-2. Rode com `--json` e parseie a linha `{"type":"result"}`; eventos de `tool_call`/`permission` ficam disponíveis para auditoria no transcript (hook do supervisor).
+2. Rode com `--json` e parseie a linha `{"type":"result"}`; eventos de `tool_call`/`permission` ficam disponíveis para auditoria no transcript.
 3. **Permissões:** em run não-interativo o default `safe` nega edit/delete/move — para o builder executar de verdade use `--permission ask` num run em TTY, `allow-all` (explícito, sob sua responsabilidade) ou deixe o AGENTE editar direto nos arquivos do repo dele e traga o diff.
 4. **Interação do usuário no meio do processo:** em run interativo use `--ui lavish` (browser) ou TTY (terminal). Em run de macro não-interativo, o usuário NÃO intercepta — programe o ponto de interação como um run separado com `--ui lavish`.
 5. **Fallback:** agente ausente/instável → implemente com o critério do próprio macro e registre a pendência no resumo (nunca trave o gate).

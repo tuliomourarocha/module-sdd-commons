@@ -1,20 +1,28 @@
+const lastVerdict = (output) => [...output.matchAll(/\b(APPROVED|CHANGES_REQUESTED)\b/g)].at(-1)?.[1];
+
+/** O parecer pediu mudanças: único caso em que um bloqueio do review volta ao builder. */
+export function changesRequested(result) {
+  return !result.error && ["end_turn", "max_tokens"].includes(result.stopReason) &&
+    lastVerdict(result.output) === "CHANGES_REQUESTED";
+}
+
 export function phaseProblem(result, { requireVerdict = false } = {}) {
   if (result.error) return result.error;
   if (!["end_turn", "max_tokens"].includes(result.stopReason)) return `Turno ACP terminou com ${result.stopReason}.`;
   const output = result.output.trim();
   if (!output) return "O agente encerrou o turno sem entregar a saída da fase.";
+  // O veredito vale mais que uma linha "Bloqueio:" usada para descrever um achado.
+  if (requireVerdict && lastVerdict(output) === "CHANGES_REQUESTED") return output;
   const blocker = /^[ \t]*(?:[-*][ \t]+)?\**BLOQUEIO\**[ \t]*:\**[ \t]*(.+)$/im.exec(output);
   if (blocker) return blocker[1];
-  if (requireVerdict) {
-    const verdict = [...output.matchAll(/\b(APPROVED|CHANGES_REQUESTED)\b/g)].at(-1)?.[1];
-    if (verdict === "CHANGES_REQUESTED") return output;
-    if (verdict !== "APPROVED") return `Parecer sem veredito conclusivo.\n${output}`;
-  }
+  if (requireVerdict && lastVerdict(output) !== "APPROVED") return `Parecer sem veredito conclusivo.\n${output}`;
   return null;
 }
 
-export function recoveryOwner(output) {
-  return /^\s*RESPONS[ÁA]VEL:\s*(planner|builder|reviewer|shipper|supervisor|humano)\s*$/im.exec(output)?.[1]?.toLowerCase() ?? "humano";
+/** Quem corrige o bloqueio de uma fase. `null` = não há handoff: o humano resolve e a mesma fase repete. */
+export function fixerFor(role, result) {
+  if (role === "shipper" || (role === "reviewer" && result?.changesRequested)) return "builder";
+  return null;
 }
 
 export async function settleStage({ run, recover, wait, onBlocked, resumeContext = "" }) {
@@ -30,12 +38,15 @@ export async function settleStage({ run, recover, wait, onBlocked, resumeContext
     while (attempts < 2) {
       attempts++;
       let repair;
-      try { repair = await recover(previous); } catch (error) { repair = { notes: error?.message || String(error) }; }
+      try { repair = await recover(previous, result); } catch (error) { repair = { notes: error?.message || String(error) }; }
+      if (repair?.rewind) return { rewind: true };
+      // Sem handoff (ou recusado pelo usuário): não há o que tentar de novo sozinho.
+      if (!repair) break;
       if (repair?.notes) previous += `\n\n${repair.notes}`;
       ready = !!repair?.ready;
       if (ready) break;
       onBlocked(previous);
-      if (!repair?.retryRecovery) break;
+      break;
     }
     if (ready) continue;
     if (!await wait(previous)) return { blocked: previous };

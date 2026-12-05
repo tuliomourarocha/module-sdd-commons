@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { cp, mkdir, readFile, writeFile, access, chmod } from "node:fs/promises";
+import { cp, mkdir, readFile, writeFile, access, chmod, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
@@ -183,7 +183,6 @@ function claudeFrontmatter(role, roleModels = claudeRoleModels) {
   if (role === "planner") return [...common, "tools: Read, Glob, Grep, Write, Edit, Bash, WebFetch, Skill"].join("\n");
   if (role === "builder") return [...common, "tools: Read, Glob, Grep, Write, Edit, Bash, WebFetch, Skill"].join("\n");
   if (role === "reviewer") return [...common, "tools: Read, Glob, Grep, Write, Edit, Bash, WebFetch, Skill"].join("\n");
-  if (role === "supervisor") return common.join("\n");
   return [...common, "tools: Read, Glob, Grep, Write, Edit, Bash, WebFetch, Skill"].join("\n");
 }
 
@@ -193,10 +192,7 @@ const descriptions = {
   builder: "Implementa full-stack a partir de um PLAN aprovado (retorna resumo em memória, nunca SUMMARY.md).",
   reviewer: "Revisa arquitetura técnica e de software; gera parecer em memória (nunca REVIEW.md/VALIDATION.md, sem lint — hooks fazem).",
   shipper: "Finaliza via hook determinístico (git/PR/CI/issue GitHub/STATE/HANDOFF); fallback minimal só STATE/HANDOFF.",
-  supervisor: "Audita ciclo completo, mede performance/alucinações/tokens e cria Issue. Acionado por hook final.",
 };
-
-const HOOKS_SUPERVISOR_REPO = "tuliomourarocha/module-sdd-commons";
 
 // Seleção interativa → mapa simples role → modelo (Claude/Codex não usam variant).
 function resolveRoleModels(selections, defaults) {
@@ -631,7 +627,28 @@ async function setupCodegraph(platformsRequested, { target, dryRun }) {  console
   }
 }
 
+// O supervisor saiu da squad. Copiar por cima não apaga o que uma versão anterior
+// instalou (e o plugin continuaria disparando), então removemos — apenas arquivos
+// que trazem a assinatura da própria squad.
+const RETIRED_SUPERVISOR = [
+  ["You are the Supervisor macro", [".opencode/agents/supervisor.md", ".claude/agents/supervisor.md", ".codex/roles/supervisor.md"]],
+  ["plugins/supervisor.ts — Hook determinístico", [".opencode/plugins/supervisor.ts"]],
+  ["hooks/supervisor.py — Hook determinístico", [".opencode/hooks/supervisor.py", ".claude/hooks/supervisor.py", ".codex/hooks/supervisor.py", "hooks/supervisor.py"]],
+];
+
+async function removeRetiredSupervisor(target, dryRun) {
+  for (const [signature, files] of RETIRED_SUPERVISOR) {
+    for (const file of files) {
+      const full = path.join(target, file);
+      if (!(await exists(full)) || !(await readFile(full, "utf8")).includes(signature)) continue;
+      if (!dryRun) await rm(full);
+      console.log(`  ${dryRun ? "[dry-run] removeria" : "removido"}: ${file} (supervisor saiu da squad)`);
+    }
+  }
+}
+
 async function installOpenCode(target, dryRun, modelSelections) {
+  await removeRetiredSupervisor(target, dryRun);
   const root = path.join(target, ".opencode");
   await copyDirectory(path.join(sourceRoot, "agents"), path.join(root, "agents"), dryRun);
   if (!dryRun) {
@@ -648,7 +665,7 @@ async function installOpenCode(target, dryRun, modelSelections) {
   }
   await copyDirectory(path.join(sourceRoot, "commands"), path.join(root, "commands"), dryRun);
   await copyDirectory(path.join(sourceRoot, "skills"), path.join(root, "skills"), dryRun);
-  // ── Hooks determinísticos (guard rails + shipper + ci-watch + supervisor) ──────
+  // ── Hooks determinísticos (guard rails + shipper + ci-watch) ──────
   // plugins: copiados para .opencode/plugins/ (auto-load pelo opencode)
   if (await exists(path.join(sourceRoot, "plugins"))) {
     await copyDirectory(path.join(sourceRoot, "plugins"), path.join(root, "plugins"), dryRun);
@@ -660,7 +677,7 @@ async function installOpenCode(target, dryRun, modelSelections) {
     await copyDirectory(path.join(sourceRoot, "hooks"), path.join(target, "hooks"), dryRun);
     if (!dryRun) {
       // garantir permissão de execução nos scripts python
-        for (const script of ["guard_rails.py", "shipper.py", "ci_watch.py", "ci_orchestrator.py", "supervisor.py"]) {
+        for (const script of ["guard_rails.py", "shipper.py", "ci_watch.py", "ci_orchestrator.py"]) {
           const p1 = path.join(root, "hooks", script);
           const p2 = path.join(target, "hooks", script);
           for (const p of [p1, p2]) {
@@ -695,6 +712,7 @@ async function installOpenCode(target, dryRun, modelSelections) {
 }
 
 async function installClaude(target, dryRun, modelSelections) {
+  await removeRetiredSupervisor(target, dryRun);
   const root = path.join(target, ".claude");
   const roleModels = resolveRoleModels(modelSelections, claudeRoleModels);
   if (!dryRun) {
@@ -709,7 +727,7 @@ async function installClaude(target, dryRun, modelSelections) {
     // hooks determinísticos Claude: settings.json + scripts em .claude/hooks/
     if (await exists(path.join(sourceRoot, "platforms", "claude", "hooks"))) {
       await copyDirectory(path.join(sourceRoot, "platforms", "claude", "hooks"), path.join(root, "hooks"), dryRun);
-      for (const script of ["guard_rails.py", "shipper.py", "ci_watch.py", "ci_orchestrator.py", "supervisor.py"]) {
+      for (const script of ["guard_rails.py", "shipper.py", "ci_watch.py", "ci_orchestrator.py"]) {
         const p = path.join(root, "hooks", script);
         if (await exists(p)) await chmod(p, 0o755).catch(() => {});
       }
@@ -728,6 +746,7 @@ async function installClaude(target, dryRun, modelSelections) {
 }
 
 async function installCodex(target, dryRun, modelSelections) {
+  await removeRetiredSupervisor(target, dryRun);
   const root = path.join(target, ".codex");
   const roleModels = resolveRoleModels(modelSelections, codexRoleModels);
   if (!dryRun) {
@@ -744,7 +763,7 @@ async function installCodex(target, dryRun, modelSelections) {
     // hooks determinísticos Codex: copia para .codex/hooks/
     if (await exists(path.join(sourceRoot, "hooks"))) {
       await copyDirectory(path.join(sourceRoot, "hooks"), path.join(root, "hooks"), dryRun);
-      for (const script of ["guard_rails.py", "shipper.py", "ci_watch.py", "ci_orchestrator.py", "supervisor.py"]) {
+      for (const script of ["guard_rails.py", "shipper.py", "ci_watch.py", "ci_orchestrator.py"]) {
         const p = path.join(root, "hooks", script);
         if (await exists(p)) await chmod(p, 0o755).catch(() => {});
       }

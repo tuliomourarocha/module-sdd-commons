@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -32,7 +32,6 @@ test("instala adaptadores com os provedores esperados", async () => {
     builder: ["opencode-go/claude-haiku-5-5", "medium"],
     reviewer: ["opencode-go/claude-haiku-5-5", "high"],
     shipper: ["opencode-go/gpt-6-luna", "medium"],
-    supervisor: ["opencode-go/glm-5.3-flash", "low"],
   };
   for (const [role, [model, variant]] of Object.entries(openCodeModels)) {
     const content = await readFile(path.join(target, ".opencode", "agents", `${role}.md`), "utf8");
@@ -47,27 +46,37 @@ test("instala adaptadores com os provedores esperados", async () => {
     assert.ok(!declared.startsWith("console-openai/"), `${role} não pode depender de crédito OpenAI`);
     assert.ok(!declared.startsWith("opencode/"), `${role} não pode usar o tier free do Zen (cota esgota e trava o ciclo)`);
   }
-  const openCodeSupervisor = await readFile(path.join(target, ".opencode", "agents", "supervisor.md"), "utf8");
-  assert.match(openCodeSupervisor, /^model: opencode-go\/glm-5\.3-flash$/m);
   assert.match(claudeHarness, /model: haiku/);
   assert.deepEqual(codexRouting.roleModels, {
     harness: "gpt-5.6-luna", planner: "gpt-5.6-sol", builder: "gpt-5.6-sol",
-    reviewer: "gpt-5.6-terra", shipper: "gpt-5.6-terra", supervisor: "gpt-5.6-terra",
+    reviewer: "gpt-5.6-terra", shipper: "gpt-5.6-terra",
   });
   assert.equal((await stat(path.join(target, ".codex", "skills", "sdd-harness", "SKILL.md"))).isFile(), true);
-  // 5 macros (checker removido) + supervisor (hook final) = 6
-  assert.equal((await readdir(path.join(target, ".codex", "roles"))).length, 6);
+  // harness + 4 macros
+  assert.equal((await readdir(path.join(target, ".codex", "roles"))).length, 5);
   // valida hooks determinísticos instalados
   assert.equal((await stat(path.join(target, ".opencode", "plugins", "guard-rails.ts"))).isFile(), true);
   assert.equal((await stat(path.join(target, ".opencode", "plugins", "shipper.ts"))).isFile(), true);
   assert.equal((await stat(path.join(target, ".opencode", "plugins", "ci-watch.ts"))).isFile(), true);
-  assert.equal((await stat(path.join(target, ".opencode", "plugins", "supervisor.ts"))).isFile(), true);
   assert.equal((await stat(path.join(target, ".opencode", "plugins", "rtk-visibility.ts"))).isFile(), true);
   assert.equal((await stat(path.join(target, ".opencode", "plugins", "observability-visibility.ts"))).isFile(), true);
   assert.equal((await stat(path.join(target, ".opencode", "hooks", "guard_rails.py"))).isFile(), true);
   assert.equal((await stat(path.join(target, ".opencode", "hooks", "shipper.py"))).isFile(), true);
   assert.equal((await stat(path.join(target, ".opencode", "hooks", "ci_watch.py"))).isFile(), true);
-  assert.equal((await stat(path.join(target, ".opencode", "hooks", "supervisor.py"))).isFile(), true);
   assert.equal((await stat(path.join(target, ".claude", "settings.json"))).isFile(), true);
   assert.equal((await stat(path.join(target, ".claude", "hooks", "guard_rails.py"))).isFile(), true);
+});
+
+test("reinstalar remove o supervisor antigo e preserva arquivos do usuário", async () => {
+  const target = await mkdtemp(path.join(tmpdir(), "sdd-harness-retired-"));
+  const retired = path.join(target, ".opencode", "plugins", "supervisor.ts");
+  const own = path.join(target, "hooks", "supervisor.py");
+  await mkdir(path.dirname(retired), { recursive: true });
+  await mkdir(path.dirname(own), { recursive: true });
+  await writeFile(retired, "/** plugins/supervisor.ts — Hook determinístico supervisor final */\n");
+  await writeFile(own, "# script do próprio projeto\n");
+  await run(process.execPath, ["bin/sdd-harness.js", "--opencode", "--target", target, "--artifacts-only"],
+    { cwd: projectRoot, env: { ...process.env, PATH: "" } });
+  await assert.rejects(stat(retired), { code: "ENOENT" });
+  assert.equal(await readFile(own, "utf8"), "# script do próprio projeto\n");
 });

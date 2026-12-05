@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { deliveryStart, runDelivery } from "../skills/acp-client/scripts/tmr_delivery.mjs";
-import { phaseProblem, recoveryOwner, settleStage } from "../skills/acp-client/scripts/tmr_recovery.mjs";
+import { changesRequested, fixerFor, phaseProblem, settleStage } from "../skills/acp-client/scripts/tmr_recovery.mjs";
 
 const hook = fileURLToPath(new URL("../hooks/shipper.py", import.meta.url));
 
@@ -128,8 +128,7 @@ test("repete a fase após o agente responsável devolver a correção", async ()
     },
     recover(error) {
       assert.match(error, /pre-receive/);
-      const owner = recoveryOwner("Corrija a validação quebrada.\nRESPONSÁVEL: Builder");
-      return { ready: owner === "builder", notes: "builder corrigiu a validação" };
+      return { ready: fixerFor("shipper") === "builder", notes: "builder corrigiu a validação" };
     },
     wait: () => assert.fail("correção disponível"),
     onBlocked: (error) => blocks.push(error),
@@ -151,4 +150,38 @@ test("mantém o bloqueio após tentativas e pausa somente por decisão humana", 
   assert.deepEqual(result, { blocked: "origin inacessível" });
   assert.equal(phaseProblem({ stopReason: "end_turn", output: "**BLOQUEIO:** chave SSH indisponível" }), "chave SSH indisponível");
   assert.match(phaseProblem({ stopReason: "end_turn", output: "veredito CHANGES_REQUESTED" }, { requireVerdict: true }), /CHANGES_REQUESTED/);
+});
+
+test("bloqueio do review volta ao builder; os demais não saltam de agente", () => {
+  const rejected = { stopReason: "end_turn", output: "Bloqueio: ORM vazando no domínio\nVEREDITO: CHANGES_REQUESTED" };
+  assert.equal(changesRequested(rejected), true);
+  assert.equal(phaseProblem(rejected, { requireVerdict: true }), rejected.output);
+  assert.equal(fixerFor("reviewer", { changesRequested: true }), "builder");
+  assert.equal(fixerFor("reviewer", { error: "Parecer sem veredito conclusivo." }), null);
+  assert.equal(fixerFor("planner", { error: "sem acesso" }), null);
+  assert.equal(fixerFor("builder", { error: "sem acesso" }), null);
+});
+
+test("correção recusada não aciona outro agente e devolve a decisão ao usuário", async () => {
+  let offers = 0;
+  const result = await settleStage({
+    run: () => ({ error: "CHANGES_REQUESTED", changesRequested: true }),
+    recover: (_, stage) => { offers++; assert.equal(stage.changesRequested, true); return null; },
+    wait: () => false,
+    onBlocked: () => {},
+  });
+  assert.equal(offers, 1);
+  assert.deepEqual(result, { blocked: "CHANGES_REQUESTED" });
+});
+
+test("correção na entrega devolve o fluxo ao review sem repetir o shipper", async () => {
+  let runs = 0;
+  const result = await settleStage({
+    run: () => { runs++; return { error: "CI falhou" }; },
+    recover: () => ({ rewind: true }),
+    wait: () => assert.fail("o fluxo deve voltar ao reviewer"),
+    onBlocked: () => {},
+  });
+  assert.equal(runs, 1);
+  assert.deepEqual(result, { rewind: true });
 });

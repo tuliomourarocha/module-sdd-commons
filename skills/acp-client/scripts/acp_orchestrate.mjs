@@ -18,7 +18,7 @@ import { createToolLogger, formatToolEvent, mergeToolUpdate, prepareTools, toolO
 import { observeDiffs } from "./acp_diffs.mjs";
 import { mcpAgentEnv, observeMcp } from "./tmr_mcp.mjs";
 import { deliveryStart, runDelivery } from "./tmr_delivery.mjs";
-import { phaseProblem, recoveryOwner, settleStage } from "./tmr_recovery.mjs";
+import { changesRequested, fixerFor, phaseProblem, settleStage } from "./tmr_recovery.mjs";
 import { codexRtkEnv, observeRtk, reviewCodexRtk } from "./tmr_rtk.mjs";
 import { SessionUsage, summarizeUsage } from "./tmr_usage.mjs";
 
@@ -27,13 +27,12 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SOURCE_ROOT = path.resolve(SCRIPT_DIR, "../../..");
 const REVIEW_FIND_SKILL = path.join(SOURCE_ROOT, "skills", "find-skills", "scripts", "find_skill.py");
 
-const ROLES = ["planner", "builder", "reviewer", "shipper", "supervisor"];
+const ROLES = ["planner", "builder", "reviewer", "shipper"];
 const ROLE_DESC = {
   planner: "planeja produto e arquitetura — produz PRD + PLAN em memória",
   builder: "implementa o plano — código, testes e verificação local",
   reviewer: "revisa arquitetura e risco — parecer APPROVED ou CHANGES_REQUESTED",
   shipper: "autoriza o hook de entrega a criar o commit, publicar em origin, abrir o PR e sincronizar a issue",
-  supervisor: "auditoria final — hooks, métricas, rtk gain, riscos e pendências",
 };
 
 const fail = (msg, code = 1) => { console.error(`acp_orchestrate: ${msg}`); process.exitCode = code; throw new Error(msg); };
@@ -425,9 +424,7 @@ async function rolePromptFor(role) {
         ? `=== RESUMO === (o que fez, arquivos alterados, decisões, pendências). Implemente direto nos arquivos do repo.`
         : role === "reviewer"
           ? `=== PARECER === (arquitetura/risco/bloqueios; verdict APPROVED ou CHANGES_REQUESTED).`
-          : role === "shipper"
-            ? `No ACP, o orquestrador executa e verifica o hook de entrega no seu gate. Sua tarefa é examinar se a entrega está pronta e informar impedimentos; use apenas inspeção para esta fase. Saída: === SHIP === com pendências concretas, se houver.`
-            : `Você é o supervisor: auditoria FINAL da execução. Leia .planning/STATE.md e .planning/HANDOFF.md (se existirem), verifique o que foi entregue no repo, rode 'rtk gain' para métricas de compressão e produza o parecer de auditoria. Saída: === SUPERVISOR === (entregas, hooks/marcadores observados, métricas, riscos, pendências).`;
+          : `No ACP, o orquestrador executa e verifica o hook de entrega no seu gate. Sua tarefa é examinar se a entrega está pronta e informar impedimentos; use apenas inspeção para esta fase. Saída: === SHIP === com pendências concretas, se houver.`;
     return `Você é o macro ${role.toUpperCase()} da squad SDD, executando via ACP em um harness externo. Siga o seu papel:\n\n${body.slice(0, 12_000)}\n\nCONTRATO DE SAÍDA (texto, no fim da resposta): ${contract}` +
       `\n\nFERRAMENTAS DA SQUAD: comece a exploração de código e impacto pelo MCP codegraph (codegraph_explore). Nos comandos shell, use o hook nativo do RTK para reescrita automática; os hooks determinísticos da squad (⟐ hook ✓) rodam nas edições. Se algo impedir a conclusão da fase, escreva uma linha BLOQUEIO: <causa concreta e evidência>.`;
   } catch {
@@ -565,10 +562,7 @@ async function main() {
   const recoveryNotes = saved?.recoveryNotes ?? [];
   let blocker = saved?.blocker ?? null;
   const statuses = Object.fromEntries(ROLES.map((role) => [role, saved?.statuses?.[role] === "completed" ? "completed" : "queued"]));
-  if (!delivery.verified) {
-    statuses.shipper = "queued";
-    statuses.supervisor = "queued";
-  }
+  if (!delivery.verified) statuses.shipper = "queued";
   const metrics = new Metrics(saved?.usage);
   const checkpoint = () => input.send({ type: "checkpoint", data: {
     harness, issue, semanticContext, outputs, approvedSkills, installedSkills, models, statuses, delivery, recoveryNotes, blocker, usage: metrics.usageByRole(),
@@ -668,14 +662,14 @@ async function main() {
     return null;
   };
 
-  const callRecoveryAgent = async (role, context, instructions) => {
+  const callRecoveryAgent = async (role, context, instructions, question, detail) => {
     const status = statuses[role];
     const previousRole = input.role();
     input.setRole(role);
     statuses[role] = "waiting";
     publish();
     try {
-      if (!await askYN(`Acionar ${role} para o desbloqueio?`, "s", instructions)) return null;
+      if (!await askYN(question, "s", detail)) return null;
       return await runAgent(role, context, instructions);
     } finally {
       statuses[role] = status;
@@ -684,36 +678,28 @@ async function main() {
     }
   };
 
-  async function recover(role, error) {
-    const context = `${contextFor()}\n\n=== BLOQUEIO EM ${role.toUpperCase()} ===\n${error}`;
-    const diagnostic = role === "supervisor" ? "reviewer" : "supervisor";
-    const diagnosis = await callRecoveryAgent(diagnostic, context,
-      "Somente diagnóstico. Investigue o bloqueio, indique a correção mínima e termine com RESPONSÁVEL: planner, builder, reviewer, shipper, supervisor ou humano (escolha um). Use humano para credenciais, acessos ou decisões que dependem dele.");
-    if (!diagnosis) return null;
-    const failed = phaseProblem(diagnosis);
-    const owner = failed ? "humano" : recoveryOwner(diagnosis.output);
-    input.log("info", `${diagnostic} encaminhou o bloqueio de ${role} a ${owner}`);
-    if (owner === "humano") return { notes: failed ?? diagnosis.output };
-    const repair = await callRecoveryAgent(owner, `${context}\n\n=== DIAGNÓSTICO · ${diagnostic} ===\n${diagnosis.output}`,
-      "Corrija somente o bloqueio encaminhado dentro do escopo do seu papel. O orquestrador cuida do commit, push e PR no gate do shipper. Registre a evidência da correção ou informe BLOQUEIO: <ação necessária>.");
-    if (!repair) return { notes: diagnosis.output };
+  // Handoff fixo, sem agente de diagnóstico: só o builder corrige, e só com aprovação.
+  async function recover(role, error, result) {
+    const fixer = fixerFor(role, result);
+    if (!fixer) return null;
+    const next = role === "reviewer" ? "Depois da correção o reviewer revisa de novo." : "Depois da correção o fluxo volta ao reviewer antes da entrega.";
+    const repair = await callRecoveryAgent(fixer, `${contextFor()}\n\n=== BLOQUEIO EM ${role.toUpperCase()} ===\n${error}`,
+      "Corrija somente os bloqueios apontados, dentro do escopo do seu papel. O orquestrador cuida do commit, push e PR no gate do shipper. Registre a evidência da correção ou informe BLOQUEIO: <ação necessária>.",
+      `O ${role} apontou bloqueios. Acionar o ${fixer} para corrigir?`, `${next}\n\n${error.slice(-4000)}`);
+    if (!repair) return null;
+    const notes = `Bloqueio apontado pelo ${role}:\n${error.slice(-3000)}\n\nCorreção do ${fixer}:\n${repair.output.slice(-4500)}`;
     const problem = phaseProblem(repair);
-    const notes = `${diagnostic} → ${owner}\n${diagnosis.output}\n\n${repair.output}`.slice(-8000);
     if (problem) return { notes: `${notes}\n${problem}` };
     recoveryNotes.push(notes);
     checkpoint();
-    if (owner === "builder" && role === "shipper") {
-      const reviewed = await callRecoveryAgent("reviewer", contextFor(), "Revise a correção do builder para liberar a entrega.");
-      const reviewProblem = reviewed ? phaseProblem(reviewed, { requireVerdict: true }) : "Correção aguarda revisão.";
-      if (reviewProblem) return { notes: `${notes}\n${reviewProblem}`, retryRecovery: !!reviewed };
-      outputs.reviewer = reviewed.output;
-    }
-    return { ready: true, notes };
+    // Código alterado depois do review: a aprovação anterior não vale mais para a entrega.
+    return role === "shipper" ? { rewind: true } : { ready: true, notes };
   }
 
   try {
-    for (const role of ROLES) {
-      if (statuses[role] === "completed") continue;
+    // Sempre a primeira fase pendente: uma correção no shipper devolve o fluxo ao reviewer.
+    let role;
+    while ((role = ROLES.find((name) => statuses[name] !== "completed"))) {
       input.setRole(role);
       statuses[role] = "waiting";
       publish();
@@ -735,7 +721,7 @@ async function main() {
             const result = await runAgent(role, context);
             if (!result) return null;
             const error = phaseProblem(result, { requireVerdict: role === "reviewer" });
-            if (error) return { error };
+            if (error) return { error, changesRequested: role === "reviewer" && changesRequested(result) };
             outputs[role] = result.output;
           }
 
@@ -757,22 +743,11 @@ async function main() {
             approvedSkills = selected;
             installedSkills = [];
             availableSkills = [];
-          } else if (role === "supervisor") {
-            statuses[role] = "waiting";
-            publish();
-            const feedback = await input.review("Revisar auditoria", outputs.supervisor, null);
-            if (feedback.text) {
-              const extra = await runAgent(role, `${context}\n\n=== AUDITORIA ANTERIOR ===\n${outputs.supervisor}\n\n=== FEEDBACK DO USUÁRIO ===\n${feedback.text}`);
-              if (!extra) return null;
-              const error = phaseProblem(extra);
-              if (error) return { error };
-              outputs.supervisor = extra.output;
-            }
           }
           return { completed: true };
         },
-        recover: (error) => availableSkills.length === approvedSkills.length ? recover(role, error) : null,
-        wait: (error) => askYN("Verificar o bloqueio novamente?", "s", `${error}\n\nEscolha Não para pausar e retomar depois.`),
+        recover: (error, result) => availableSkills.length === approvedSkills.length ? recover(role, error, result) : null,
+        wait: (error) => askYN(`Rodar o ${role} novamente?`, "s", `${error}\n\nEscolha Não para pausar e retomar depois.`),
         onBlocked(error) {
           statuses[role] = "blocked";
           input.setRole(role);
@@ -785,6 +760,13 @@ async function main() {
       if (!settled) return "cancelled";
       if (settled.blocked) return "blocked";
       blocker = null;
+      if (settled.rewind) {
+        statuses.reviewer = "queued";
+        statuses.shipper = "queued";
+        checkpoint();
+        publish();
+        continue;
+      }
       metrics.end(role);
       statuses[role] = "completed";
       checkpoint();

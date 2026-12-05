@@ -290,7 +290,7 @@ export const GuardRailsPlugin: Plugin = async ({ $, directory, client }) => {
       if (!isCodeFile(filePath)) return;
 
       // evita loop se o próprio guard criar log (inclui HOOKS.log)
-      if (filePath.includes("guard-rails.log") || filePath.includes("HOOKS.log") || filePath.includes("hook-audit") || filePath.includes("SUPERVISOR")) return;
+      if (filePath.includes("guard-rails.log") || filePath.includes("HOOKS.log") || filePath.includes("hook-audit")) return;
 
       try {
         await runGuardRails($, directory, filePath, client, output);

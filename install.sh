@@ -291,6 +291,18 @@ install_hooks() {
   [ "$count" -gt 0 ] && ok "hooks ($count scripts python)" || skip "hooks: nenhum script encontrado"
 }
 
+# O supervisor saiu da squad: apaga o que versões anteriores instalaram, só
+# quando o arquivo traz a assinatura da própria squad.
+remove_retired_supervisor() {
+  local f
+  for f in "$TARGET"/{agents,plugins,hooks}/supervisor.{md,ts,py} \
+    {.,.opencode,.claude,"$(dirname "$TARGET")"}/{agents,plugins,hooks}/supervisor.{md,ts,py}; do
+    [ -f "$f" ] || continue
+    grep -qE "You are the Supervisor macro|(plugins/supervisor\.ts|hooks/supervisor\.py) — Hook determinístico" "$f" || continue
+    rm -f "$f" && ok "removido $f (supervisor saiu da squad)"
+  done
+}
+
 install_github() {
   local src="$1"
   local dst="$TARGET/.github"
@@ -700,7 +712,7 @@ main() {
       skip "plugins: diretório não encontrado"
     fi
 
-    # Hooks python (guard rails + supervisor)
+    # Hooks python (guard rails + shipper + ci-watch)
     if has_dir "hooks"; then
       install_hooks "$SRC_ROOT/hooks"
     else
@@ -775,10 +787,11 @@ p.write_text(json.dumps(j, indent=2) + '\n')
   fi
 
   echo ""
+  remove_retired_supervisor
   ok "Instalação concluída!"
   echo ""
   info "Para verificar os arquivos instalados: ls -la $TARGET/"
-  info "Hooks determinísticos: .opencode/plugins/guard-rails.ts (pós-edição) + supervisor.ts (final) → Ver hooks/README.md"
+  info "Hooks determinísticos: .opencode/plugins/guard-rails.ts (pós-edição) + shipper.ts (entrega) → Ver hooks/README.md"
   info "RTK: comandos reescritos aparecem com '⟐ rtk ✓' na saída (economia acumulada: rtk gain); skills/codegraph/hooks aparecem com marcadores ⟐ no transcript"
   info "CodeGraph: MCP 'codegraph' ativo no projeto — 'opencode mcp list' para conferir; ast-grep para busca estrutural"
   info "ACP: rode 'sdd-acp' para abrir o Console TMR no navegador."

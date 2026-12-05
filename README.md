@@ -60,13 +60,15 @@ sessão. O histórico recente fica em memória e pode ser exportado pela página
 2. Informe a issue por link, `owner/repo#N` ou `#N` no repositório atual. O TMR
    verifica a autenticação do `gh` antes de carregar a issue.
 3. Aprove cada fase e escolha o modelo em ordem de custo-benefício. O ciclo inclui
-   planner, builder, reviewer, shipper e supervisor. `--model <id>` fixa um
+   planner, builder, reviewer e shipper. `--model <id>` fixa um
    modelo para todas as fases. Permissões de ferramentas, mensagens ao agente e
-   cancelamento ficam no console.
-4. Revise o plano e a auditoria no próprio painel. O planner apresenta skills
+   cancelamento ficam no console. Se o review pedir mudanças, o console pergunta se
+   deve acionar o builder; aprovada a correção, o reviewer revisa de novo. Uma falha
+   de entrega segue builder → reviewer → shipper. Bloqueios do planner ou do builder
+   voltam para você, e a mesma fase repete.
+4. Revise o plano no próprio painel. O planner apresenta skills
    locais e sugestões do skills.sh. As sugestões escolhidas passam pela auditoria
-   pública antes da instalação. O feedback do plano segue para o builder e o da
-   auditoria pode iniciar mais um turno com o supervisor.
+   pública antes da instalação. O feedback do plano segue para o builder.
 
 Cada sessão mostra a issue, etapas e métricas informadas pelo ACP. O quadro
 **Skills e hooks** registra a atividade observada durante a execução. A aba
@@ -144,7 +146,7 @@ usuário e agentes:
 
 - `rtk-visibility.ts`: marca comandos shell reescritos pelo RTK (`RTK_VISIBILITY=0` desliga só o marcador; `RTK_DISABLED=1` desliga o rtk inteiro).
 - `observability-visibility.ts`: marca carregamento de skills e consultas codegraph.
-- Hooks determinísticos (`guard-rails`, `shipper`, `ci-watch`, `supervisor`): marcam quando são acionados e seu status. `OBSERVABILITY_VISIBILITY=0` desliga só os marcadores de observabilidade/hooks (os hooks continuam rodando).
+- Hooks determinísticos (`guard-rails`, `shipper`, `ci-watch`): marcam quando são acionados e seu status. `OBSERVABILITY_VISIBILITY=0` desliga só os marcadores de observabilidade/hooks (os hooks continuam rodando).
 
 ### CodeGraph + ast-grep — inteligência semântica durante a instalação
 
@@ -203,7 +205,7 @@ A **escolha de modelos por agente acontece no runtime, no wizard do `sdd-acp`** 
 lista completa com custos ($/Mtok in·out) e o recomendado por papel, reusando o
 mesmo ranking (`bin/lib/model-picker.js`). A instalação continua com um padrão por
 plataforma — no OpenCode o cenário é de custo-benefício no plano **OpenCode Go**
-(`opencode-go/*`) — `harness`/`shipper` em `gpt-6-luna`, `planner`/`supervisor` em
+(`opencode-go/*`) — `harness`/`shipper` em `gpt-6-luna`, `planner` em
 `glm-5.3-flash` e `builder`/`reviewer` em `claude-haiku-5-5`; no Claude Code,
 aliases Anthropic (`haiku`/`sonnet`); no Codex, o roteamento GPT-5.6 (Luna, Terra e
 Sol) gravado em `.codex/sdd-harness.json`. Esse padrão é gravado no frontmatter de

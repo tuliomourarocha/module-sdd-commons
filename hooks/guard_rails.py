@@ -382,15 +382,13 @@ def check_forbidden_artifacts(file: Path, report: GuardReport):
             )
             report.blocked = True
             return True
-    # bloqueia qualquer .planning/PRD.md, PLAN.md, arch/** além dos permitidos STATE/HANDOFF (single source) — CI_REPORT/SUPERVISOR etc agora são seções em HANDOFF/STATE, não arquivos separados
+    # bloqueia qualquer .planning/PRD.md, PLAN.md, arch/** além dos permitidos STATE/HANDOFF (single source) — CI_REPORT etc agora são seções em HANDOFF/STATE, não arquivos separados
     if ".planning/" in rel:
         # Apenas STATE, HANDOFF e HOOKS.log são permitidos por default; CI_REPORT etc bloqueados (legado só via env)
         allowed = {".planning/STATE.md", ".planning/HANDOFF.md", ".planning/HOOKS.log"}
         # Legado: se env legado ativo, permite temporariamente
         if os.environ.get("CI_WATCH_LEGACY", "") in ("1", "true", "yes"):
             allowed.update({".planning/CI_REPORT.md", ".planning/ci_metrics.json", ".planning/CI_RETRIES.json"})
-        if os.environ.get("SUPERVISOR_LEGACY", "") in ("1", "true", "yes"):
-            allowed.update({".planning/SUPERVISOR_REPORT.md", ".planning/supervisor_metrics.json", ".planning/SUPERVISOR_PROMPT.md"})
         if os.environ.get("ORCH_LEGACY_JSON", "") in ("1", "true", "yes"):
             allowed.update({".planning/ORCHESTRATOR_STATE.json", ".planning/COORCHESTRATOR_STATE.json"})
         # se é .planning/*.md e não está na allow list, e não é codebase/*, bloqueia se for SUMMARY/REVIEW/VALIDATION/PRD/PLAN/arch
@@ -404,7 +402,7 @@ def check_forbidden_artifacts(file: Path, report: GuardReport):
                         line=None,
                         rule="guard/forbidden-planning-artifact",
                         severity="HIGH",
-                        message=f"Artefato .planning não permitido: `{rel}` — apenas STATE/HANDOFF/HOOKS.log podem persistir (ci-watch/supervisor/orquestrador devem atualizar HANDOFF/STATE via marcadores, não criar .md separados).",
+                        message=f"Artefato .planning não permitido: `{rel}` — apenas STATE/HANDOFF/HOOKS.log podem persistir (ci-watch/orquestrador devem atualizar HANDOFF/STATE via marcadores, não criar .md separados).",
                         tool="guard",
                     )
                 )

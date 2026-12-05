@@ -25,19 +25,6 @@
         ]
       }
     ],
-    "Stop": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "if [ \"${SDD_ACP_MANAGES_SHIPPER:-}\" = 1 ]; then exit 0; fi; python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/supervisor.py --run --repo \"$CLAUDE_PROJECT_DIR\" --repo-slug tuliomourarocha/module-sdd-commons 2>&1 | head -100; echo \"[supervisor hook] done\"; exit 0",
-            "timeout": 90000,
-            "description": "🤖 Supervisor — métricas performance/alucinações/tokens + Issue GitHub"
-          }
-        ]
-      }
-    ],
     "PreToolUse": [
       {
         "matcher": "Write",
@@ -58,8 +45,6 @@
       "Bash(python3 .claude/hooks/guard_rails.py*)",
       "Bash(python3 hooks/shipper.py*)",
       "Bash(python3 .claude/hooks/shipper.py*)",
-      "Bash(python3 hooks/supervisor.py*)",
-      "Bash(python3 .claude/hooks/supervisor.py*)",
       "Bash(gh issue create*)",
       "Bash(gh issue view*)",
       "Bash(gh pr create*)",

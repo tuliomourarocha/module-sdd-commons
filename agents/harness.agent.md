@@ -63,11 +63,19 @@ Ambíguo → pergunte: `feature | project | bugfix`.
 1. `task("planner")` → PRD, PLAN, arch (em memória) + backlog no GitHub (cria issues/épics, labels de prioridade, milestones de sprints; retorna números).
    **Gate 1:** "Plano pronto. Avançar para builder?" → Avançar | Revisar | Abortar
 2. `task("builder")` → código no disco + resumo (em memória); move a issue para execução (`In Progress` — nunca cria).
-3. `task("reviewer")` → parecer de arquitetura (em memória).
-   **Gate 2:** "Review ok. Avançar para shipper?" → Avançar | Corrigir (volta builder, máx 2) | Abortar
+3. `task("reviewer")` → parecer de arquitetura (em memória), terminando em `VEREDITO: APPROVED` ou `VEREDITO: CHANGES_REQUESTED`.
+   - `CHANGES_REQUESTED` → **Gate 2:** "Review apontou bloqueios. Acionar o builder para corrigir?" → Corrigir | Abortar. Aprovado: `task("builder")` com o parecer em `context:` e, em seguida, `task("reviewer")` de novo. Repita até `APPROVED` (máx 2 voltas; depois peça decisão ao humano).
+   - `APPROVED` → **Gate 3:** "Review ok. Avançar para shipper?" → Avançar | Abortar
 4. `task("shipper")` → commit, PR, CI, STATE/HANDOFF + encerra a issue no GitHub (nunca cria).
 
-Depois disso, **encerre**. Guard rails, ci-watch e supervisor rodam como hooks por conta própria: você não os chama e não espera por eles.
+Depois disso, **encerre**. Guard rails e ci-watch rodam como hooks por conta própria: você não os chama e não espera por eles.
+
+## Ordem e bloqueios
+
+- A ordem é `planner → builder → reviewer → shipper`. Nunca pule fase, nunca chame o shipper sem `VEREDITO: APPROVED`.
+- Bloqueio do review → builder → reviewer, sempre com a aprovação do usuário antes do builder. Nenhum outro agente faz diagnóstico.
+- Falha de entrega ou `CI_FAILED_NEEDS_FIX` → pergunte antes; aprovado: builder → reviewer → shipper.
+- `BLOQUEIO:` do planner ou do builder → mostre ao usuário e pare. Com a resposta, repita a mesma fase.
 
 ## Contexto
 
@@ -80,5 +88,5 @@ Depois disso, **encerre**. Guard rails, ci-watch e supervisor rodam como hooks p
 - Nunca passe `model` no `task()`.
 - Nunca carregue skill nenhuma — todas estão bloqueadas (`skill: deny`). Backlog GitHub, git, CI e deploy são dos macros (issues: `planner` cria, `builder` move, `shipper` encerra) e dos hooks, não seu.
 - Não peça a um macro o que não é do papel dele: reviewer não roda lint/testes, builder não faz PR, planner não escreve código.
-- Máximo 2 voltas builder→reviewer; depois peça decisão ao humano.
+- Todo acionamento do builder para correção exige aprovação do usuário.
 - Responda em português, curto: o que delegou, o resultado, o próximo passo.

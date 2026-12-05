@@ -18,7 +18,6 @@ Protocolo padronizado de estado e handoff entre agentes.
 ├── STATE.md          # Estado atual da execução (escrito APENAS pelo shipper) — DISCO
 ├── HANDOFF.md        # Último handoff (sobrescrito APENAS pelo shipper) — DISCO
 ├── CI_REPORT.md      # CI watch hook — DISCO
-├── SUPERVISOR_REPORT.md # supervisor hook — DISCO
 └── (nenhum outro arquivo deve existir em disco — especialmente SUMMARY/REVIEW/VALIDATION são PROIBIDOS)
 
 Memória (via task() → harness injeta como context:, nunca em disco):
@@ -33,7 +32,7 @@ Memória (via task() → harness injeta como context:, nunca em disco):
     └── deployment.md
 ```
 
-> **Restrição obrigatória — Anti-loop:** Apenas `STATE.md`/`HANDOFF.md` (+ `CI_REPORT.md`/`SUPERVISOR_REPORT.md`) persistem. `PRD.md`, `PLAN.md` e `arch/*` são **em memória** (retornados via `task()` ao `harness`); builder retorna **resumo** e reviewer retorna **parecer** em memória (nunca `SUMMARY.md`/`REVIEW.md`). `permission: .planning/** deny` para `planner|builder|reviewer`; `shipper`/hook só `allow` para `STATE.md`/`HANDOFF.md`. `VALIDATION.md`/`SUMMARY.md`/`REVIEW.md` são **PROIBIDOS** e bloqueados com `HIGH` (checker → hook guard_rails). Proibido criar esses arquivos em disco.
+> **Restrição obrigatória — Anti-loop:** Apenas `STATE.md`/`HANDOFF.md` (+ `CI_REPORT.md`) persistem. `PRD.md`, `PLAN.md` e `arch/*` são **em memória** (retornados via `task()` ao `harness`); builder retorna **resumo** e reviewer retorna **parecer** em memória (nunca `SUMMARY.md`/`REVIEW.md`). `permission: .planning/** deny` para `planner|builder|reviewer`; `shipper`/hook só `allow` para `STATE.md`/`HANDOFF.md`. `VALIDATION.md`/`SUMMARY.md`/`REVIEW.md` são **PROIBIDOS** e bloqueados com `HIGH` (checker → hook guard_rails). Proibido criar esses arquivos em disco.
 
 ## Protocolo
 

@@ -328,7 +328,7 @@ def load_context(context_file: str | None) -> dict[str, Any]:
         return {}
 
 def strip_marker_blocks(text: str) -> str:
-    """Remove todos os blocos de marcadores de hooks (CI/GITHUB/SUPERVISOR/ORCHESTRATOR) de um texto."""
+    """Remove todos os blocos de marcadores de hooks (CI/GITHUB/ORCHESTRATOR, incl. SUPERVISOR legado) de um texto."""
     for start, end in (
         (GITHUB_HANDOFF_START, GITHUB_HANDOFF_END),
         ("<!-- CI_REPORT:START -->", "<!-- CI_REPORT:END -->"),
@@ -495,7 +495,7 @@ def generate_state(repo: Path, git_info: dict[str, Any], context: dict[str, Any]
     lines.append("")
     lines.append("## Next")
     lines.append("")
-    lines.append("- Done — aguardar supervisor hook (`hooks/supervisor.py`) para auditoria final")
+    lines.append("- Done — aguardar o CI do PR (`hooks/ci_watch.py`)")
     lines.append("")
     lines.append("---")
     lines.append(f"_Atualizado por `hooks/shipper.py` em {now}_")

@@ -43,7 +43,6 @@ const defaults = {
   builder: { model: "opencode-go/claude-haiku-5-5", variant: "medium" },
   reviewer: { model: "opencode-go/claude-haiku-5-5", variant: "high" },
   shipper: { model: "opencode-go/gpt-6-luna", variant: "medium" },
-  supervisor: { model: "opencode-go/glm-5.3-flash", variant: "low" },
 };
 
 test("recomendação por papel mantém o padrão da squad no topo", () => {
