@@ -5,35 +5,26 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { Rpc, handleNotification } from "./acp_client.mjs";
+import { Rpc, handleNotification, permissionChoices, permissionResult } from "./acp_client.mjs";
+import { AGENT_PRESETS, authRequired, depsExcludedFor, resolveAgentPreset } from "./acp_agents.mjs";
 import { ensureDeps } from "./ensure_deps.mjs";
 import { loadModelPools, modelPricing, rankModels, chooseVariant, loadDefaults } from "../../../bin/lib/model-picker.js";
-import { configurePhaseModel, groupSessionModels, mergeAvailableModels } from "./tmr_models.mjs";
+import { configureCodexMode, configurePhaseModel, groupSessionModels, mergeAvailableModels } from "./tmr_models.mjs";
 import * as ui from "./tmr_ui.mjs";
 import * as input from "./tmr_web_input.mjs";
 import * as review from "./tmr_review.mjs";
 import { serveTmr } from "./tmr_web.mjs";
 import { editDetails, observeFiles, prepareTools, toolOutput } from "./tmr_tools.mjs";
-import { observeMcp } from "./tmr_mcp.mjs";
+import { mcpAgentEnv, observeMcp } from "./tmr_mcp.mjs";
 import { deliveryStart, runDelivery } from "./tmr_delivery.mjs";
 import { phaseProblem, recoveryOwner, settleStage } from "./tmr_recovery.mjs";
-import { observeRtk } from "./tmr_rtk.mjs";
+import { codexRtkEnv, observeRtk, reviewCodexRtk } from "./tmr_rtk.mjs";
 import { SessionUsage, summarizeUsage } from "./tmr_usage.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 // scripts → acp-client → skills → raiz do pacote/repo
 const SOURCE_ROOT = path.resolve(SCRIPT_DIR, "../../..");
 const REVIEW_FIND_SKILL = path.join(SOURCE_ROOT, "skills", "find-skills", "scripts", "find_skill.py");
-
-const AGENT_PRESETS = {
-  opencode: { command: "opencode", args: ["acp"], authHint: "opencode auth login", platform: "opencode" },
-  codex: {
-    command: "npx",
-    args: ["-y", "@agentclientprotocol/codex-acp"],
-    authHint: "codex login",
-    platform: "codex",
-  },
-};
 
 const ROLES = ["planner", "builder", "reviewer", "shipper", "supervisor"];
 const ROLE_DESC = {
@@ -202,22 +193,24 @@ async function finishCancelledPrompt(response) {
 }
 
 // ------------------------------------------------------------------- run de fase via ACP
-async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, selectEffort, onModel, rolePrompt, task, prevContext, metrics, renderer, mcpServer, reportMcp, skillsPrompt }) {
+async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, selectEffort, onModel, rolePrompt, task, prevContext, metrics, renderer, mcpServer, reportMcp, rtk, confirmRtk, skillsPrompt }) {
   const toolCalls = new Map();
   const uniqueSession = tools.size;
   const usage = new SessionUsage();
   metrics.phase(role).sessions.push(usage);
   let rtkCalls = 0;
   const warn = (message) => input.log("warn", message);
-  const audit = observeRtk(({ status, command }) => {
+  const codex = preset.platform === "codex";
+  const env = mcpAgentEnv(rtk && codex ? codexRtkEnv(process.env) : process.env, preset.platform, mcpServer ? [mcpServer] : []);
+  const audit = rtk ? observeRtk(({ status, command }) => {
     rtkCalls++;
     bump(metrics.phase(role).cmds, `RTK · ${status}`);
     const marker = status === "reescrito" ? "⟐ rtk ✓" : "⟐ rtk";
     input.log(status === "falhou" ? "warn" : "tool", `${marker} · ${status} · ${command}`);
-  }, warn);
+  }, warn) : null;
   const files = await observeFiles(cwd, (message) => input.log("file", message));
   const child = spawn(preset.command, preset.args, {
-    cwd, env: { ...(audit?.env ?? process.env), SDD_ACP_MANAGES_SHIPPER: "1" }, stdio: ["pipe", "pipe", "pipe"],
+    cwd, env: { ...audit?.env, ...env, PATH: audit?.env.PATH ?? env.PATH, SDD_ACP_MANAGES_SHIPPER: "1" }, stdio: ["pipe", "pipe", "pipe"],
   });
   let spawnError;
   child.on("error", (error) => {
@@ -262,17 +255,19 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
     onRequest: async (req) => {
       const m = req.method;
       if (m === "session/request_permission") {
-        const options = req.params?.options ?? [];
-        const allow = options.find((o) => o.kind === "allow_once");
-        const reject = options.find((o) => o.kind === "reject_once");
+        const { allow, reject } = permissionChoices(req.params?.options);
         const tool = req.params?.toolCall ?? {};
         const kind = tool.kind ?? "ACP";
         const title = tool.title ?? "Ferramenta ACP";
-        const details = [title, ...(tool.locations ?? []).map(({ path }) => path)];
-        const approved = allow && (kind === "read" || await askYN(`Permitir ferramenta · ${kind}?`, "n", details.join("\n")));
+        const { command, cwd: commandCwd, reason, description, url } = tool.rawInput ?? {};
+        const text = (tool.content ?? []).filter((item) => item.type === "content" && item.content?.type === "text")
+          .map((item) => item.content.text);
+        const details = [...new Set([title, command, commandCwd, reason, description, url, ...text, allow?.name, ...(tool.locations ?? []).map(({ path }) => path)]
+          .filter((value) => typeof value === "string" && value))];
+        const approved = allow && (kind === "read" && allow.kind === "allow_once" || await askYN(`Permitir ferramenta · ${kind}?`, "n", details.join("\n")));
         const chosen = approved ? allow : reject;
         renderer.emit({ type: "permission", kind, title, choice: approved ? "permitida" : "recusada" });
-        return { outcome: chosen ? { outcome: "selected", optionId: chosen.optionId } : { outcome: "cancelled" } };
+        return permissionResult(chosen?.optionId);
       }
       if (m === "fs/read_text_file") {
         // paths relativos resolvem contra o CWD DA SESSÃO, não do orquestrador
@@ -305,21 +300,23 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: false },
     }, 60_000).catch((e) => {
-      if (e.acpError?.code === -32003 || /auth/i.test(e.message)) fail(`harness pediu auth — rode: ${preset.authHint}`, 3);
+      if (authRequired(e)) fail(`harness pediu auth — rode: ${preset.authHint}`, 3);
       fail(`initialize falhou: ${e.message}`, 4);
     });
     const steeringSupported = Boolean(init?._meta?.steering?.supported);
 
-    mcp = observeMcp(mcpServer, reportMcp);
-    const newParams = { cwd, mcpServers: [mcp.server] };
+    if (mcpServer) mcp = observeMcp(mcpServer, reportMcp);
+    const newParams = { cwd, mcpServers: mcp ? [mcp.server] : [] };
     if (preset.platform === "opencode" && model?.modelValue) newParams.model = model.modelValue;
     const info = await rpc.request("session/new", newParams, 120_000).catch((error) => {
-      if (error.acpError?.code === -32000 || /auth/i.test(error.message)) fail(`Harness requer autenticação. Execute ${preset.authHint}.`, 3);
+      if (authRequired(error)) fail(`Harness requer autenticação. Execute ${preset.authHint}.`, 3);
       throw error;
     });
     sessionId = info?.sessionId;
     if (!sessionId) throw new Error("O harness não abriu uma sessão ACP.");
-    mcp.update();
+    mcp?.update();
+    if (rtk && codex) await reviewCodexRtk(rpc, cwd, confirmRtk, warn);
+    if (codex) await configureCodexMode(rpc, sessionId, info);
     const { selected, activeModel, level } = await configurePhaseModel({
       rpc, sessionId, info, platform: preset.platform, saved: model, forced: forcedModel,
       pickModel: selectModel, pickEffort: selectEffort,
@@ -360,13 +357,13 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
       }
     });
 
-    const prompt = [rolePrompt, task, skillsPrompt, prevContext].filter(Boolean).join("\n\n");
+    const prompt = [rolePrompt, task, prevContext, skillsPrompt].filter(Boolean).join("\n\n");
     const reportVersion = usage.reportVersion;
     const promptResponse = rpc.request("session/prompt", {
       sessionId,
       prompt: [{ type: "text", text: prompt }],
     }).catch((e) => {
-      if (e.acpError?.code === -32003 || /auth/i.test(e.message)) fail(`auth exigida — rode: ${preset.authHint}`, 3);
+      if (authRequired(e)) fail(`auth exigida — rode: ${preset.authHint}`, 3);
       throw e;
     });
     const res = await Promise.race([stopped, promptResponse]);
@@ -410,7 +407,7 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
       (tool.kind === "execute" && typeof tool.rawInput?.command === "string" ||
         /^(?:bash|shell|exec_command|unifiedExec)$/.test(tool.name ?? ""))).length;
     if (audit && rtkCalls < shellCalls) {
-      warn("Há comandos de shell no ACP sem registro do RTK. Confira se o hook nativo está carregado e autorizado.");
+      warn(`RTK · ${rtkCalls} consultas observadas para ${shellCalls} comandos de shell concluídos.`);
     }
     await files.stop();
   }
@@ -464,7 +461,7 @@ function makeRenderer(role) {
   };
 }
 
-async function reviewPlanner({ issue, plan, cwd, harness }) {
+async function reviewPlanner({ issue, plan, cwd }) {
   const title = `Revisar plano · #${issue.number} ${issue.title}`;
   const suggestions = await review.skillSuggestions(REVIEW_FIND_SKILL, issue, plan, cwd);
   const state = { decisions: new Map(), notes: [] };
@@ -484,17 +481,20 @@ async function reviewPlanner({ issue, plan, cwd, harness }) {
   } finally {
     input.send({ type: "state", data: { reviewUrl: null } });
   }
-  if (!finished) {
+  const selectedSkills = () => suggestions.remote.filter((_, index) => state.decisions.get(index) === "aprovar");
+  let selected = selectedSkills();
+  // O instalador usa o slug como diretório, e duas fontes com o mesmo slug se sobrescrevem.
+  while (!finished || new Set(selected.map(({ slug }) => slug.toLowerCase())).size !== selected.length) {
     const fallback = { ...suggestions, approved: [...state.decisions]
       .filter(([, decision]) => decision === "aprovar").map(([index]) => index) };
-    const feedback = await input.review(title, plan, fallback);
+    const feedback = await input.review(finished ? "Selecione uma fonte por nome de skill" : title, plan, fallback);
     state.decisions = new Map(feedback.skills.map((index) => [index, "aprovar"]));
     if (feedback.text) state.notes.push(feedback.text);
+    selected = selectedSkills();
+    finished = true;
   }
-  const selected = suggestions.remote.filter((_, index) => state.decisions.get(index) === "aprovar");
-  const installed = await review.installApprovedSkills(selected, REVIEW_FIND_SKILL, cwd, harness, input.log);
   if (state.notes.length) plan += `\n\n=== FEEDBACK DA REVISÃO ===\n${state.notes.join("\n\n")}`;
-  return { plan, installed };
+  return { plan, selected };
 }
 
 async function main() {
@@ -510,15 +510,18 @@ async function main() {
   }
   let harness = saved?.harness ?? flag("--agent");
   if (!harness) {
-    const options = ["OpenCode · ACP nativo", "Codex · adaptador oficial"];
-    harness = ["opencode", "codex"][await input.select("Escolha o harness", options, 1)];
+    const presets = Object.entries(AGENT_PRESETS);
+    const index = await input.select("Escolha o harness", presets.map(([, { label }]) => label), 1);
+    harness = presets[index][0];
   }
   if (!Object.hasOwn(AGENT_PRESETS, harness)) fail(`Harness desconhecido: ${harness}`, 2);
   input.send({ type: "state", data: { harness } });
-  if (!argv.includes("--no-ensure") && process.env.ACP_SKIP_ENSURE !== "1") {
-    ensureDeps({ inherit: false, exclude: harness === "codex" ? ["opencode"] : [],
+  const noEnsure = argv.includes("--no-ensure") || process.env.ACP_SKIP_ENSURE === "1";
+  if (!noEnsure) {
+    ensureDeps({ inherit: false, exclude: depsExcludedFor(harness),
       log: (message) => input.log(/falhou|NÃO instalado|não iniciou|aviso:/i.test(message) ? "warn" : "info", message) });
   }
+  const preset = resolveAgentPreset(harness, { noEnsure });
 
   let defaults;
   if (!saved) {
@@ -529,8 +532,12 @@ async function main() {
   let issue = saved?.issue;
   while (!issue) {
     const link = await ask("Issue do GitHub", { hint: "Link da issue, organização/repo#123 ou #123", required: true });
-    while (spawnSync("gh", ["auth", "status"], { cwd, stdio: "ignore", timeout: 20_000 }).status !== 0) {
-      if (!(await askYN("GitHub CLI requer autenticação. Verificar novamente?", "n", "Execute gh auth login, depois volte a esta página."))) return "cancelled";
+    while (true) {
+      const auth = spawnSync("gh", ["auth", "status"], { cwd, encoding: "utf8", timeout: 20_000 });
+      if (auth.status === 0) break;
+      const detail = auth.error?.message ?? (auth.stderr || auth.stdout).trim();
+      const hint = auth.error ? "Verifique se gh está disponível no PATH do processo sdd-acp." : "Verifique a credencial com gh auth status e renove-a com gh auth login se necessário.";
+      if (!(await askYN("GitHub CLI indisponível. Verificar novamente?", "n", `${detail.slice(0, 1000)}\n${hint}`))) return "cancelled";
     }
     issue = await fetchIssue(link, cwd);
     if (!issue) console.error("Issue indisponível. Confira o link e o acesso ao repositório.");
@@ -538,12 +545,21 @@ async function main() {
 
   input.send({ type: "state", data: { issue } });
   const integrations = await prepareTools({ harness, cwd, ask: askYN, onTool: reportSetupTool });
-  if (!integrations) return "cancelled";
+  let declinedRtk = false;
+  const confirmRtk = async (...args) => {
+    if (declinedRtk) return false;
+    const approved = await askYN(...args);
+    declinedRtk = !approved;
+    return approved;
+  };
   const semanticContext = saved?.semanticContext ?? (await integrations.semanticContext(issue.title)).slice(0, 10000);
   const outputs = saved?.outputs ?? {};
   let installedSkills = saved?.installedSkills ?? [];
-  let availableSkills = await review.availableApprovedSkills(installedSkills, cwd, harness);
-  let mcpStatus = { name: integrations.mcpServer.name, status: "queued" };
+  let approvedSkills = saved?.approvedSkills ?? installedSkills.map(({ id, slug }) => ({
+    id, slug, source: id.slice(0, id.lastIndexOf("/")),
+  }));
+  let { available: availableSkills } = await review.prepareApprovedSkills(approvedSkills, installedSkills, cwd);
+  let mcpStatus = { name: "codegraph", status: integrations.mcpServer ? "queued" : "failed" };
   const models = saved?.models ?? {};
   const delivery = saved?.delivery ?? deliveryStart(cwd);
   const recoveryNotes = saved?.recoveryNotes ?? [];
@@ -555,7 +571,7 @@ async function main() {
   }
   const metrics = new Metrics(saved?.usage);
   const checkpoint = () => input.send({ type: "checkpoint", data: {
-    harness, issue, semanticContext, outputs, installedSkills, models, statuses, delivery, recoveryNotes, blocker, usage: metrics.usageByRole(),
+    harness, issue, semanticContext, outputs, approvedSkills, installedSkills, models, statuses, delivery, recoveryNotes, blocker, usage: metrics.usageByRole(),
   } });
   checkpoint();
   const publish = () => {
@@ -583,6 +599,21 @@ async function main() {
     ...recoveryNotes.slice(-6).map((note) => `=== RECUPERAÇÃO ===\n${note}`),
   ].join("\n\n");
 
+  const prepareSkills = async () => {
+    let selection = await review.prepareApprovedSkills(approvedSkills, installedSkills, cwd);
+    const retryable = selection.missing.filter(({ source }) => source);
+    if (retryable.length) {
+      const installed = await review.installApprovedSkills(retryable, REVIEW_FIND_SKILL, cwd, harness, input.log);
+      const updates = new Map(installedSkills.map((skill) => [skill.id, skill]));
+      for (const skill of installed) updates.set(skill.id, skill);
+      installedSkills = [...updates.values()];
+      checkpoint();
+      selection = await review.prepareApprovedSkills(approvedSkills, installedSkills, cwd);
+    }
+    availableSkills = selection.available;
+    return selection;
+  };
+
   const runAgent = async (role, context, instructions = "") => {
     input.setRole(role);
     if (forcedModel && models[role]?.modelValue !== forcedModel) models[role] = await modelPricing(harness, forcedModel);
@@ -608,15 +639,19 @@ async function main() {
       statuses[role] = "running";
       metrics.start(role);
       publish();
-      availableSkills = await review.availableApprovedSkills(installedSkills, cwd, harness);
+      const { prompt: skillsPrompt, missing } = await prepareSkills();
+      if (missing.length) {
+        return { error: `Skills obrigatórias indisponíveis · ${missing.map(({ id }) => id).join(", ")}. Confira a auditoria e a instalação no log.` };
+      }
       phaseText.set(role, "");
       catalog = undefined;
       const result = await runPhase({
-        preset: AGENT_PRESETS[harness], cwd, role, model: models[role], forcedModel, selectModel,
+        preset, cwd, role, model: models[role], forcedModel, selectModel,
         selectEffort: (...args) => pickEffortForRole(role, roleDefault, ...args),
         onModel: (selected) => { models[role] = selected; },
         rolePrompt, task, prevContext: context, metrics, renderer: makeRenderer(role), mcpServer: integrations.mcpServer,
-        skillsPrompt: review.approvedSkillsPrompt(availableSkills),
+        rtk: integrations.rtk, confirmRtk,
+        skillsPrompt,
         reportMcp: (status) => {
           mcpStatus = { ...mcpStatus, status, role };
           if (status === "connected") input.log("tool", `CodeGraph · conexão MCP verificada · ${role}`);
@@ -708,10 +743,11 @@ async function main() {
           } else if (role === "planner") {
             statuses[role] = "waiting";
             publish();
-            const { plan, installed } = await reviewPlanner({ issue, plan: outputs.planner, cwd, harness });
+            const { plan, selected } = await reviewPlanner({ issue, plan: outputs.planner, cwd });
             outputs.planner = plan;
-            installedSkills = installed;
-            availableSkills = installed;
+            approvedSkills = selected;
+            installedSkills = [];
+            availableSkills = [];
           } else if (role === "supervisor") {
             statuses[role] = "waiting";
             publish();
@@ -726,7 +762,7 @@ async function main() {
           }
           return { completed: true };
         },
-        recover: (error) => recover(role, error),
+        recover: (error) => availableSkills.length === approvedSkills.length ? recover(role, error) : null,
         wait: (error) => askYN("Verificar o bloqueio novamente?", "s", `${error}\n\nEscolha Não para pausar e retomar depois.`),
         onBlocked(error) {
           statuses[role] = "blocked";

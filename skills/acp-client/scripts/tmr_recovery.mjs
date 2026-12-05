@@ -1,4 +1,5 @@
 export function phaseProblem(result, { requireVerdict = false } = {}) {
+  if (result.error) return result.error;
   if (!["end_turn", "max_tokens"].includes(result.stopReason)) return `Turno ACP terminou com ${result.stopReason}.`;
   const output = result.output.trim();
   if (!output) return "O agente encerrou o turno sem entregar a saída da fase.";

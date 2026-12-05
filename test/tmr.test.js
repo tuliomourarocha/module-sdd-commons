@@ -1,15 +1,79 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { fork, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
-import { observeRtk } from "../skills/acp-client/scripts/tmr_rtk.mjs";
-import { observeMcp } from "../skills/acp-client/scripts/tmr_mcp.mjs";
+import { codexRtkEnv, observeRtk, reviewCodexRtk } from "../skills/acp-client/scripts/tmr_rtk.mjs";
+import { mcpAgentEnv, observeMcp } from "../skills/acp-client/scripts/tmr_mcp.mjs";
+import { fileURLToPath } from "node:url";
 import { SessionUsage, summarizeUsage } from "../skills/acp-client/scripts/tmr_usage.mjs";
-import { applyReviewPrompts, approvedSkillsPrompt, availableApprovedSkills, buildReviewHtml } from "../skills/acp-client/scripts/tmr_review.mjs";
+import { applyReviewPrompts, buildReviewHtml, prepareApprovedSkills } from "../skills/acp-client/scripts/tmr_review.mjs";
+
+test("o console oferece Claude junto de OpenCode e Codex", { timeout: 5000 }, async (t) => {
+  const orchestrator = fileURLToPath(new URL("../skills/acp-client/scripts/acp_orchestrate.mjs", import.meta.url));
+  const worker = fork(orchestrator, ["--no-ensure"], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  t.after(() => worker.kill());
+  const prompt = new Promise((resolve) => worker.on("message", (message) => {
+    if (message.type === "prompt") resolve(message.prompt);
+  }));
+  worker.send({ type: "resume", data: null });
+  assert.deepEqual((await prompt).options, ["OpenCode · ACP nativo", "Codex · adaptador oficial", "Claude Code · adaptador ACP"]);
+});
+
+test("devolve a decisão de shell no formato ACP e prioriza a aprovação única", () => {
+  const client = fileURLToPath(new URL("../bin/sdd-acp.js", import.meta.url));
+  const agent = `
+    const readline = require('node:readline');
+    const send = (message) => console.log(JSON.stringify({jsonrpc:'2.0', ...message}));
+    let prompt;
+    readline.createInterface({input:process.stdin}).on('line', (line) => {
+      const {id, method, result} = JSON.parse(line);
+      if (method === 'initialize') send({id, result:{protocolVersion:1}});
+      if (method === 'session/new') send({id, result:{sessionId:'fixture'}});
+      if (method === 'session/prompt') {
+        prompt = id;
+        send({id:10, method:'session/request_permission',params:{toolCall:{kind:'execute',title:'git fetch'},options:[
+          {optionId:'always',kind:'allow_always'},{optionId:'once',kind:'allow_once'},{optionId:'deny',kind:'reject_once'}]}});
+      }
+      if (id === 10 && !method) {
+        if (result?.outcome?.outcome === 'selected' && result.outcome.optionId === 'once') send({id:prompt,result:{stopReason:'end_turn'}});
+        else send({id:prompt,error:{code:-32603,message:'resposta de permissão inválida'}});
+      }
+    });`;
+  const result = spawnSync(process.execPath, [client, "client", "--command", process.execPath, "--arg", "-e", "--arg", agent,
+    "--no-ensure", "--permission", "allow-all", "--json", "Valide a conexão"], { encoding: "utf8", timeout: 6000 });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /"stopReason":"end_turn"/);
+});
+
+test("carrega o hook Codex ao lado da configuração do usuário e só aprova o hash exibido", async () => {
+  const env = codexRtkEnv({ CODEX_CONFIG: '{"hooks":{"Stop":[]},"features":{"example":true}}' });
+  const config = JSON.parse(env.CODEX_CONFIG);
+  assert.deepEqual(config.features, { example: true });
+  assert.deepEqual(config.hooks.Stop, []);
+  assert.equal(codexRtkEnv(env), env);
+  assert.deepEqual(config.hooks.PreToolUse[0].hooks[0], { type: "command", command: "rtk hook codex" });
+  const hook = { enabled: true, eventName: "preToolUse", matcher: "Bash", command: "rtk hook codex", key: "session:rtk", currentHash: "sha256:123" };
+  const calls = [];
+  const rpc = { async request(method, params) {
+    calls.push([method, params]);
+    return method.endsWith("list") ? { hooks: [hook] } : { trusted: true };
+  } };
+  await reviewCodexRtk(rpc, "/work", () => false, () => {});
+  assert.equal(calls.length, 1);
+  await reviewCodexRtk(rpc, "/work", (_title, _default, detail) => detail.includes(hook.currentHash), assert.fail);
+  assert.deepEqual(calls.at(-1), ["_codex/hooks/trust", { cwd: "/work", hooks: [{ key: hook.key, currentHash: hook.currentHash }] }]);
+});
+
+test("habilita a substituição do MCP duplicado somente em sessões Codex que recebem servidor", () => {
+  const env = { PATH: "/bin" };
+  assert.equal(mcpAgentEnv(env, "claude", [{}]), env);
+  assert.equal(mcpAgentEnv(env, "codex", []), env);
+  assert.deepEqual(mcpAgentEnv(env, "codex", [{}]), { ...env, DISABLE_MCP_CONFIG_FILTERING: "true" });
+});
 
 test("confirma o MCP quando recebe a lista de ferramentas da sessão", { timeout: 5000 }, async (t) => {
   const statuses = [];
@@ -59,24 +123,35 @@ test("registra falha quando o processo do MCP não inicia", { timeout: 5000 }, a
   assert.deepEqual(statuses, ["connecting", "failed"]);
 });
 
-test("só anuncia skills aprovadas com SKILL.md disponível para a fase", async (t) => {
+test("carrega as skills aprovadas e só permite o fallback local com a seleção vazia", async (t) => {
   const cwd = await mkdtemp(path.join(tmpdir(), "sdd-test-skills-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
-  const common = ".agents/skills/example/SKILL.md";
-  const legacy = ".opencode/skills/legacy/SKILL.md";
-  for (const file of [common, legacy]) {
+  const first = ".agents/skills/example/SKILL.md";
+  const second = ".opencode/skills/legacy/SKILL.md";
+  const local = ".opencode/skills/example/SKILL.md";
+  for (const [file, content] of [[first, "Instruções da primeira aprovada"], [second, "Instruções da segunda aprovada"], [local, "Instruções locais"]]) {
     await mkdir(path.dirname(path.join(cwd, file)), { recursive: true });
-    await writeFile(path.join(cwd, file), "---\nname: example\n---\n");
+    await writeFile(path.join(cwd, file), content);
   }
-  const approved = ["example", "legacy", "missing"].map((slug) => ({ id: `owner/repo/${slug}`, slug }));
-  const opencode = await availableApprovedSkills(approved, cwd, "opencode");
-  assert.deepEqual(opencode.map(({ file }) => file), [common, legacy]);
-  const codex = await availableApprovedSkills(approved, cwd, "codex");
-  assert.deepEqual(codex.map(({ file }) => file), [common]);
-  assert.match(approvedSkillsPrompt(codex), /owner\/repo\/example · \.agents\/skills\/example\/SKILL\.md/);
-  assert.doesNotMatch(approvedSkillsPrompt(codex), /legacy|missing/);
-  await rm(path.join(cwd, common));
-  assert.equal(approvedSkillsPrompt(await availableApprovedSkills(approved, cwd, "codex")), "");
+  const approved = ["example", "legacy"].map((slug) => ({ id: `owner/repo/${slug}`, slug }));
+  const installed = approved.map(({ id }, index) => ({ id, file: [first, second][index] }));
+  const ready = await prepareApprovedSkills(approved, installed, cwd);
+  assert.deepEqual(ready.available, installed);
+  assert.deepEqual(ready.missing, []);
+  assert.match(ready.prompt, /USO OBRIGATÓRIO/);
+  assert.match(ready.prompt, /Instruções da primeira aprovada/);
+  assert.match(ready.prompt, /Instruções da segunda aprovada/);
+  assert.doesNotMatch(ready.prompt, /Instruções locais/);
+
+  const partial = await prepareApprovedSkills(approved, installed.slice(1), cwd);
+  assert.deepEqual(partial.missing, [approved[0]]);
+  assert.equal(partial.prompt, null);
+  await rm(path.join(cwd, first));
+  const removed = await prepareApprovedSkills(approved, installed, cwd);
+  assert.deepEqual(removed, partial);
+  const empty = await prepareApprovedSkills([], installed, cwd);
+  assert.match(empty.prompt, /pode recorrer às skills locais/);
+  assert.doesNotMatch(empty.prompt, /Instruções da segunda aprovada/);
 });
 
 test("parar o agente encerra pergunta pendente e aciona cancelamento da fase", async (t) => {
@@ -156,9 +231,15 @@ test("preserva o texto final do Lavish e considera a última decisão enviada pa
   ], suggestions);
   assert.deepEqual([...state.decisions], [[0, "rejeitar"]]);
   assert.deepEqual(state.notes, ["Usar React", "Cobrir também a navegação por teclado."]);
+  applyReviewPrompts(state, [
+    { tag: "tmr-plan-review", prompt: '{"decisions":[["skill-0","aprovar"]]}' },
+    { tag: "tmr-plan-review", prompt: '{"decisions":[["skill-0",""]]}' },
+  ], suggestions);
+  assert.equal(state.decisions.size, 0);
   const html = buildReviewHtml("Plano", "<img src=x>", suggestions);
   assert.ok(html.includes("&lt;img src=x&gt;"));
   assert.ok(html.includes("&lt;script&gt;React&lt;/script&gt;"));
+  assert.match(html, /Aprovar para uso obrigatório/);
 });
 
 test("registra cada consulta do RTK e preserva a resposta do hook nativo", { skip: process.platform === "win32" }, async (t) => {

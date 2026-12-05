@@ -7,6 +7,13 @@ import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(import.meta.url);
 
+export function mcpAgentEnv(env, platform, servers) {
+  // O instalador também registra codegraph. O Codex deve usar a conexão da sessão
+  // para o observador acompanhar o handshake, mantendo os demais MCPs configurados.
+  if (platform === "codex" && servers.length) return { ...env, DISABLE_MCP_CONFIG_FILTERING: "true" };
+  return env;
+}
+
 export function observeMcp(server, report) {
   const dir = mkdtempSync(path.join(tmpdir(), "sdd-mcp-"));
   const statusFile = path.join(dir, "status");

@@ -8,6 +8,7 @@
  *   - rtk          → brew install rtk-ai/tap/rtk | curl installer (verifica rtk gain
  *                    p/ descartar o "Rust Type Kit" homônimo)
  *   - opencode     → curl -fsSL https://opencode.ai/install | bash (o AGENT do ACP)
+ *   - codex-acp, claude-agent-acp → adaptadores npm do Agent Client Protocol
  *
  * Uso:
  *   node ensure_deps.mjs                 # garante tudo (idempotente)
@@ -20,9 +21,7 @@
  * dependência que falha não derruba o run — vira warning + hint.
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { accessSync, constants } from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { AGENT_PRESETS, findExecutable } from "./acp_agents.mjs";
 
 const BIN = (name, args) => {
   try {
@@ -41,14 +40,8 @@ const installed = (name, args = ["--version"]) => {
 const npm = () => installed("npm", ["--version"]) ? "npm" : null;
 const brew = () => installed("brew", ["--version"]) ? "brew" : null;
 
-function executableExists(name) {
-  return (process.env.PATH ?? "").split(path.delimiter).some((dir) => {
-    try { accessSync(path.join(dir || ".", name), constants.X_OK); return true; } catch { return false; }
-  });
-}
-
-function checkError(name) {
-  const result = BIN(name, ["--version"]);
+function checkError(name, args = ["--version"]) {
+  const result = BIN(name, args);
   const detail = String(result?.stderr || result?.error?.message || result?.stdout || `código ${result?.status ?? "desconhecido"}`).trim().split("\n")[0];
   return `${name} existe no PATH, mas não iniciou: ${detail}`;
 }
@@ -96,6 +89,14 @@ const DEPS = [
     fallbackHint: "curl -fsSL https://opencode.ai/install | bash",
     required: true, // o agente default do ACP
   },
+  ...[AGENT_PRESETS.codex, AGENT_PRESETS.claude].map(({ command, pkg, platform }) => ({
+    id: command,
+    versionArgs: platform === "claude" ? ["--cli", "--version"] : ["--version"],
+    check() { return installed(command, this.versionArgs); },
+    install: (log, o) => run(npm() ? ["npm", "install", "-g", pkg] : null, log, o),
+    fallbackHint: `npx -y ${pkg}`,
+    required: false,
+  })),
 ];
 
 function run(cmd, log, { inherit = false } = {}) {
@@ -120,9 +121,9 @@ export function ensureDeps({ only = null, exclude = [], doctor = false, log = co
   for (const dep of deps) {
     let version = dep.check();
     let action = "ok";
-    if (!version && executableExists(dep.id)) {
+    if (!version && findExecutable(dep.id)) {
       action = "falhou";
-      log(`[ensure-deps] ${checkError(dep.id)}. Verifique permissões e configuração; a instalação não será repetida.`);
+      log(`[ensure-deps] ${checkError(dep.id, dep.versionArgs)}. Verifique permissões e configuração; a instalação não será repetida.`);
     } else if (!version && !doctor) {
       log(`[ensure-deps] ${dep.id} ausente — instalando…`);
       const r = dep.install((s) => log(`[ensure-deps] ${dep.id}: ${s}`), { inherit });

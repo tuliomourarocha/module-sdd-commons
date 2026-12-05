@@ -5,7 +5,8 @@
  * A squad (harness → planner → builder → reviewer) é o ACP CLIENT; os harness
  * externos rodam como ACP AGENTS em subprocessos:
  *   - opencode → `opencode acp` (nativo)
- *   - codex    → `npx -y @agentclientprotocol/codex-acp` (adaptador oficial)
+ *   - codex    → `codex-acp` (adaptador oficial)
+ *   - claude   → `claude-agent-acp`
  *
  * Uso:
  *   acp_client.mjs --agent opencode --cwd <dir> "implemente a subtask X"
@@ -21,7 +22,7 @@
  *     do agente + campo de conversa do Lavish como entrada do usuário.
  *
  * Flags principais:
- *   --agent opencode|codex     qual harness iniciar (default: opencode)
+ *   --agent opencode|codex|claude  qual harness iniciar (default: opencode)
  *   --cwd <dir>                diretório da sessão (default: cwd do processo)
  *   --session <id>             retomar sessão existente (session/load)
  *   --model <id>               modelo da sessão
@@ -44,16 +45,11 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { ensureDeps } from "./ensure_deps.mjs";
-import { applySessionModel } from "./tmr_models.mjs";
-
-const AGENT_PRESETS = {
-  opencode: { command: "opencode", args: ["acp"], authHint: "opencode auth login" },
-  codex: {
-    command: "npx",
-    args: ["-y", "@agentclientprotocol/codex-acp"],
-    authHint: "codex login (ou CODEX_PATH=/path/to/codex para usar seu binário)",
-  },
-};
+import { AGENT_PRESETS, authRequired, depsExcludedFor, findExecutable, resolveAgentPreset } from "./acp_agents.mjs";
+import { applySessionModel, configureCodexMode } from "./tmr_models.mjs";
+import { codegraphServer } from "./tmr_tools.mjs";
+import { mcpAgentEnv } from "./tmr_mcp.mjs";
+import { codexRtkEnv, observeRtk, reviewCodexRtk } from "./tmr_rtk.mjs";
 
 // ---------------------------------------------------------------- CLI parsing
 function parseArgs(argv) {
@@ -83,7 +79,7 @@ function parseArgs(argv) {
     switch (a) {
       case "--agent": {
         const v = arg();
-        if (!AGENT_PRESETS[v]) fail(`agente desconhecido: ${v} (use ${Object.keys(AGENT_PRESETS).join("|")} ou --command)`, 2);
+        if (!Object.hasOwn(AGENT_PRESETS, v)) fail(`agente desconhecido: ${v} (use ${Object.keys(AGENT_PRESETS).join("|")} ou --command)`, 2);
         opts.agent = v;
         break;
       }
@@ -284,14 +280,24 @@ function rendererJsonLog(opts, line) {
 // ------------------------------------------------------------------ Permissões
 const SAFE_KINDS = new Set(["read"]);
 
+export function permissionChoices(options = []) {
+  return {
+    allow: options.find((o) => o.kind === "allow_once") ?? options.find((o) => o.kind === "allow_always"),
+    reject: options.find((o) => o.kind === "reject_once"),
+  };
+}
+
+export function permissionResult(optionId) {
+  return { outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" } };
+}
+
 async function answerPermission(req, opts, rl) {
   const tc = req.params?.toolCall ?? {};
   const options = req.params?.options ?? [];
-  const allow = options.find((o) => o.kind === "allow_once" || o.kind === "allow_always");
-  const reject = options.find((o) => o.kind === "reject_once");
+  const { allow, reject } = permissionChoices(options);
   let choice = null;
   if (opts.permission === "allow-all") choice = allow;
-  else if (opts.permission === "safe" && SAFE_KINDS.has(tc.kind ?? "")) choice = allow;
+  else if (opts.permission === "safe" && allow?.kind === "allow_once" && SAFE_KINDS.has(tc.kind ?? "")) choice = allow;
   else if (process.stdin.isTTY && rl) {
     const names = options.map((o) => `${o.optionId ?? o.name}:${o.kind}`).join(", ");
     process.stdout.write(`\n🔑 permissão pedida [${tc.kind ?? "?"}] ${tc.title ?? ""} (${names})\n`);
@@ -299,7 +305,7 @@ async function answerPermission(req, opts, rl) {
     if (/^(s|si|sim|y|yes)$/i.test(ans.trim())) choice = allow;
   }
   if (!choice && reject) choice = reject;
-  const picked = choice?.optionId ?? choice?.name ?? null;
+  const picked = choice?.optionId ?? null;
   return { picked, option: choice };
 }
 
@@ -320,8 +326,7 @@ async function handleAgentRequest(req, ctx) {
       title: req.params?.toolCall?.title,
       choice: option?.kind ?? "none",
     });
-    if (!picked) throw new Error("nenhuma opção de permissão disponível");
-    return { optionId: picked };
+    return permissionResult(picked);
   }
   if (m === "fs/read_text_file") {
     const { path: p, line, limit } = req.params ?? {};
@@ -484,6 +489,7 @@ export function parsePollResponse(raw) {
 // ------------------------------------------------------------------------- main
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  const noEnsure = opts.noEnsure || process.env.ACP_SKIP_ENSURE === "1";
 
   // bootstrap de dependências: lavish-axi + codegraph + rtk + opencode
   // (idempotente, instala o que falta; --no-ensure ou ACP_SKIP_ENSURE=1 pula)
@@ -492,8 +498,8 @@ async function main() {
     if (opts.json) console.log(JSON.stringify(results));
     process.exit(results.some((r) => r.required && !r.version) ? 4 : 0);
   }
-  if (!opts.noEnsure && !process.env.ACP_SKIP_ENSURE) {
-    ensureDeps({ log: (s) => rendererJsonLog(opts, s) });
+  if (!noEnsure) {
+    ensureDeps({ exclude: depsExcludedFor(opts.command ? null : opts.agent), log: (s) => rendererJsonLog(opts, s) });
   }
 
   if (!withinRoots(opts.cwd, [path.resolve(opts.cwd)])) fail("--cwd inválido", 2);
@@ -502,9 +508,20 @@ async function main() {
 
   await fs.access(opts.cwd).catch(() => fail(`--cwd não existe: ${opts.cwd}`, 2));
 
-  const preset = opts.command ? { command: opts.command, args: opts.args, authHint: "verifique o login do agente custom" } : AGENT_PRESETS[opts.agent];
+  const preset = opts.command ? { command: opts.command, args: opts.args, authHint: "verifique o login do agente custom" } : resolveAgentPreset(opts.agent, { noEnsure });
   const renderer = new Renderer(opts.json);
   const rl = process.stdin.isTTY && !opts.ui ? readline.createInterface({ input: process.stdin, terminal: true }) : null;
+  const graph = preset.platform && codegraphServer(opts.cwd);
+  const mcpServers = graph ? [graph] : [];
+  const codex = preset.platform === "codex";
+  const rtk = preset.platform && process.env.RTK_DISABLED !== "1" && findExecutable("rtk");
+  const warn = (message) => renderer.emit({ type: "status", message });
+  const env = mcpAgentEnv(rtk && codex ? codexRtkEnv(process.env) : process.env, preset.platform, mcpServers);
+  const audit = rtk && observeRtk(({ status, command }) => {
+    const marker = status === "reescrito" ? "⟐ rtk ✓" : "⟐ rtk";
+    warn(`${marker} · ${status} · ${command}`);
+  }, warn);
+  if (audit) process.once("exit", () => audit.close());
 
   const ui = opts.ui ? new LavishUi(opts, { agentLabel: opts.command ?? opts.agent }) : null;
   if (ui) ui.onFeedback = (p) => steering.push({ text: p.text, from: "lavish" });
@@ -545,10 +562,11 @@ async function main() {
 
   let child;
   try {
-    child = spawn(preset.command, preset.args, { cwd: opts.cwd, stdio: ["pipe", "pipe", "pipe"] });
+    child = spawn(preset.command, preset.args, { cwd: opts.cwd, env: { ...audit?.env, ...env, PATH: audit?.env.PATH ?? env.PATH }, stdio: ["pipe", "pipe", "pipe"] });
   } catch (err) {
     fail(`não consegui iniciar o agente (${preset.command}): ${err.message}`, 4);
   }
+  child.stdin.on("error", () => {});
 
   const ctx = { opts, rl, roots, renderer };
   const rpc = new Rpc(child, {
@@ -567,7 +585,7 @@ async function main() {
       clientCapabilities: { fs: { readTextFile: true, writeTextFile: true, readDirectory: true }, terminal: false },
     }, 60_000);
   } catch (err) {
-    if (err.acpError?.code === -32003 || /auth/i.test(err.message)) {
+    if (authRequired(err)) {
       console.error(`acp_client: agente pediu autenticação (${err.message}).`);
       console.error(`acp_client: rode antes: ${preset.authHint}`);
       process.exit(3);
@@ -578,23 +596,30 @@ async function main() {
 
   // 2) session/new ou session/load
   let sessionId;
-  const configureCodexModel = opts.agent === "codex" && !opts.command && opts.model;
+  const selectModel = opts.model && (codex || preset.platform === "claude");
   try {
     let info;
     if (opts.session) {
-      info = await rpc.request("session/load", { sessionId: opts.session, cwd: opts.cwd, mcpServers: [] }, 120_000);
+      info = await rpc.request("session/load", { sessionId: opts.session, cwd: opts.cwd, mcpServers }, 120_000);
       sessionId = info?.sessionId ?? opts.session;
     } else {
-      const params = { cwd: opts.cwd, mcpServers: [] };
-      if (opts.mode) params.mode = opts.mode;
-      if (opts.model && !configureCodexModel) params.model = opts.model;
+      const params = { cwd: opts.cwd, mcpServers };
+      if (opts.mode && !codex) params.mode = opts.mode;
+      if (opts.model && !selectModel) params.model = opts.model;
       info = await rpc.request("session/new", params, 120_000);
       sessionId = info?.sessionId;
     }
     if (!sessionId) throw new Error("O harness não abriu uma sessão ACP.");
-    if (configureCodexModel) await applySessionModel(rpc, sessionId, info ?? {}, opts.model);
+    if (rtk && codex) {
+      await reviewCodexRtk(rpc, opts.cwd, (title, _default, detail) => rl
+        ? new Promise((resolve) => rl.question(`${title}\n${detail}\n[s/N] `, (answer) => resolve(/^(s|sim|y|yes)$/i.test(answer.trim()))))
+        : false, warn);
+    }
+    if (codex) await configureCodexMode(rpc, sessionId, info ?? {}, opts.mode ?? undefined);
+    if (selectModel) await applySessionModel(rpc, sessionId, info ?? {}, opts.model);
     renderer.emit({ type: "status", message: `sessão ${opts.session ? "retomada" : "criada"}: ${sessionId}` });
   } catch (err) {
+    if (authRequired(err)) fail(`autenticação exigida. rode: ${preset.authHint}`, 3);
     fail(`preparação da sessão falhou: ${err.message}`, 4);
   }
   ui?.setSession(sessionId);
@@ -607,6 +632,7 @@ async function main() {
     await runTurn(batch);
   };
 
+  let turnFailed = false;
   async function runTurn(text) {
     steering.turnActive = true;
     ui?.setPrompt(text.slice(0, 160));
@@ -619,12 +645,13 @@ async function main() {
       });
       stopReason = res?.stopReason ?? "end_turn";
     } catch (err) {
-      if (err.acpError?.code === -32003 || /auth/i.test(err.message)) {
+      if (authRequired(err)) {
         console.error(`acp_client: autenticação exigida. rode: ${preset.authHint}`);
         process.exit(3);
       }
       renderer.emit({ type: "status", message: `prompt falhou: ${err.message}` });
       stopReason = "error";
+      turnFailed = true;
     }
     steering.turnActive = false;
     ui?.event(`■ turno encerrado (${stopReason})`);
@@ -668,7 +695,7 @@ async function main() {
     child.on("exit", () => res(null));
     setTimeout(() => { child.kill("SIGTERM"); res(null); }, 3000);
   });
-  process.exit(0);
+  process.exit(turnFailed ? 4 : 0);
 }
 
 // ------------------------------------------------------------- notificações ACP

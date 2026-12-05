@@ -94,6 +94,21 @@ export async function applySessionModel(rpc, sessionId, info, modelValue) {
   return (await setSessionModel(rpc, sessionId, info, modelValue)).modelValue;
 }
 
+export async function configureCodexMode(rpc, sessionId, info, requested = process.env.INITIAL_AGENT_MODE) {
+  const option = info.configOptions?.find(({ category, type }) => category === "mode" && type === "select");
+  const current = option?.currentValue ?? info.modes?.currentModeId;
+  // Só troca o padrão de auto-review. Perfis da sessão e escolhas explícitas são preservados.
+  const mode = requested || (current === "agent" ? "workspace-write" : current);
+  if (!mode || mode === current) return;
+  if (selectValues(option).some(({ value }) => value === mode)) {
+    await rpc.request("session/set_config_option", { sessionId, configId: option.id, value: mode }, 30_000);
+  } else if (info.modes?.availableModes?.some(({ id }) => id === mode)) {
+    await rpc.request("session/set_mode", { sessionId, modeId: mode }, 30_000);
+  } else if (requested) {
+    throw new Error(`Modo Codex indisponível nesta sessão ACP · ${mode}`);
+  }
+}
+
 function sessionEffort(info) {
   const option = info.configOptions?.find(({ category, type }) => category === "thought_level" && type === "select");
   const values = selectValues(option).filter(({ value }) => typeof value === "string" && value);

@@ -1,15 +1,15 @@
 ---
 name: acp-client
 description: >-
-  Client ACP v1 da squad: roda OpenCode (`opencode acp`) ou Codex
-  (`@agentclientprotocol/codex-acp`) como agentes externos controlados pela
+  Client ACP v1 da squad: roda OpenCode (`opencode acp`), Codex (`codex-acp`)
+  ou Claude Code (`claude-agent-acp`) como agentes externos controlados pela
   squad via JSON-RPC sobre stdio. Streaming de mensagens/tools/plano, gate de
   permissões com policy, e campo de interação do usuário no MEIO do processo
   (terminal TTY ou console HTML via Lavish). Use quando builder/planner
   delegarem execução a um harness externo ou precisarem de sessão retomável.
 ---
 
-# ACP Client — OpenCode e Codex como agentes da squad
+# ACP Client — OpenCode, Codex e Claude Code
 
 O macro é o **client**; o harness externo é o **agent**. Toda a execução (mensagens, tool calls, plano, permissões) é externalizada para o processo que chama — observável, gate-kept e interceptável no meio do turno.
 
@@ -17,7 +17,7 @@ O macro é o **client**; o harness externo é o **agent**. Toda a execução (me
 
 Use `sdd-acp` para abrir o console HTML local na escolha do harness.
 No clone da squad, a entrada equivalente é `node bin/sdd-acp.js`.
-O console aceita `--cwd <repo>`, `--agent opencode|codex`, `--model <id>`,
+O console aceita `--cwd <repo>`, `--agent opencode|codex|claude`, `--model <id>`,
 `--port <n>`, `--no-open` e `--no-ensure`.
 
 Na página, escolha o harness, decida sobre a instalação de artefatos e a limpeza
@@ -29,7 +29,10 @@ A página reúne permissões ACP, mensagens ao agente, logs e métricas por fase
 Ao fim do planner, o console abre um HTML temporário no Lavish Editor com o plano
 e sugestões de skills.sh baseadas na issue. Enfileire decisões e observações e
 use **Send & End** para concluir. Skills remotas aprovadas passam pela auditoria
-pública antes da instalação. O feedback do plano segue para o builder. No
+pública antes da instalação e são obrigatórias nas fases seguintes. O console
+carrega o conteúdo das aprovadas no contexto do agente e bloqueia a fase se
+alguma estiver indisponível. Com a seleção vazia, o agente pode recorrer às
+skills locais da tarefa. O feedback do plano segue para o builder. No
 console, o feedback da auditoria pode iniciar mais um turno do supervisor.
 Harnesses com steering nativo recebem mensagens durante o turno. Os demais
 recebem a mensagem em um turno extra.
@@ -43,6 +46,12 @@ com opção de verificar novamente ou pausar e retomar pelo checkpoint da sessã
 O modo de uma subtask, `sdd-acp client`, continua disponível para macros e
 automações. A opção `--ui lavish` desse modo abre um console de steering durante o turno.
 
+No Codex, autorize o hook de sessão `rtk hook codex` no console ou em um
+terminal interativo na primeira execução. Com o modo padrão do Codex, o ACP
+mantém o workspace em sandbox e encaminha ao usuário pedidos de aprovação
+para operações como o acesso à rede por Git e GitHub CLI. Os perfis e modos
+explicitamente escolhidos pelo usuário continuam disponíveis.
+
 ## Bootstrap de dependências (automático a cada run)
 
 Antes de qualquer chamada, o client roda `ensure_deps.mjs` (idempotente, saída em stderr) e **instala o que estiver ausente** pelo método oficial de cada um:
@@ -53,6 +62,8 @@ Antes de qualquer chamada, o client roda `ensure_deps.mjs` (idempotente, saída 
 | `codegraph` | `codegraph --version` | `npm install -g @colbymchenry/codegraph` |
 | `rtk` | `rtk --version` **+ `rtk gain`** (descarta o Rust Type Kit homônimo) | `brew install rtk-ai/tap/rtk` (sem brew: installer oficial via curl) |
 | `opencode` | `opencode --version` (required) | `curl -fsSL https://opencode.ai/install \| bash` |
+| `codex-acp` | `codex-acp --version` | `npm install -g @agentclientprotocol/codex-acp` |
+| `claude-agent-acp` | `claude-agent-acp --cli --version` | `npm install -g @agentclientprotocol/claude-agent-acp` |
 
 - Opt-out: `--no-ensure` ou env `ACP_SKIP_ENSURE=1` (CI, rede bloqueada).
 - Diagnóstico sem run: `node skills/acp-client/scripts/acp_client.mjs --doctor [--json]`.
@@ -62,13 +73,14 @@ Antes de qualquer chamada, o client roda `ensure_deps.mjs` (idempotente, saída 
 
 - `--agent opencode` → rode `opencode auth login` uma vez (credenciais do provider já configuradas).
 - `--agent codex` → rode `codex login` uma vez (ou `CODEX_PATH` para binário próprio).
+- `--agent claude` → rode `claude auth login` uma vez.
 - Se falhar com `auth_required` (exit 3), o client imprime o hint exato — autentique e repita. ZERO chamadas sem auth.
 
 ## Uso (script único, zero dependências, Node >= 18)
 
 ```bash
 node skills/acp-client/scripts/acp_client.mjs \
-  --agent opencode \        # opencode (nativo) | codex (adaptador) | --command <bin> --arg <a>
+  --agent opencode \        # opencode | codex | claude | --command <bin> --arg <a>
   --cwd "<repo-alvo>" \
   [--session <sessionId>]   # retomar sessão (session/load)
   [--model "provider/model"] \

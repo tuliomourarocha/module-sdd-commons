@@ -608,19 +608,6 @@ async function initCodegraphIndex(target, dryRun) {
   }
 }
 
-// Pré-download do adaptador oficial do Codex (ACP) — o primeiro run com
-// --agent codex no TMR não paga o download on-demand (fallback: npx -y ao vivo).
-async function installCodexAcpAdapter(dryRun) {
-  if (spawnSync("command", ["-v", "codex-acp"], { shell: true }).status === 0) {
-    console.log("✓ adaptador codex-acp já instalado");
-    return;
-  }
-  console.log("… pré-baixando adaptador Codex (@agentclientprotocol/codex-acp)");
-  const result = spawnSync("npm", ["install", "-g", "@agentclientprotocol/codex-acp"], { stdio: "inherit" });
-  if (result.status === 0) console.log("✓ codex-acp instalado");
-  else console.log("⚠ npm install -g @agentclientprotocol/codex-acp falhou — o primeiro run codex usará 'npx -y' on-demand");
-}
-
 async function setupCodegraph(platformsRequested, { target, dryRun }) {  console.log("\n== CodeGraph + ast-grep — inteligência semântica ==");
   try {
     if (platformsRequested.length === 0) {
@@ -771,14 +758,13 @@ async function main() {
   const { selected, target, dryRun, rtk, codegraph, modelPicker, artifactsOnly } = parseArgs(process.argv.slice(2));
 
   // ── Modo ACP-only (default, sem plataforma): baixa SÓ a pilha ACP ──────────
-  // rtk + codegraph/ast-grep + lavish + opencode + adaptador codex-acp.
+  // rtk + codegraph/ast-grep + lavish + opencode + adaptadores Codex e Claude.
   // Os artefatos da squad e os MCPs são instalados pelo TMR no momento da
   // execução (wizard sdd-acp), para o harness escolhido.
   if (selected.length === 0 && !rtk.only) {
     console.log("Modo ACP-only: instalando apenas a pilha ACP (artefatos e MCPs viram com o TMR — sdd-acp)");
     const ensure = spawnSync(process.execPath, [path.join(sourceRoot, "skills", "acp-client", "scripts", "ensure_deps.mjs")], { stdio: "inherit" });
     if (ensure.status !== 0) throw new Error("bootstrap de dependências falhou (ensure_deps) — rode sdd-acp doctor para diagnosticar");
-    await installCodexAcpAdapter(dryRun);
     console.log("\n✓ Pilha ACP pronta. Agora rode o wizard:");
     if (spawnSync("command", ["-v", "sdd-acp"], { shell: true }).status !== 0) {
       console.log("  ⚠ 'sdd-acp' não está no PATH. Opções:");

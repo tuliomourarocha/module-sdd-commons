@@ -62,7 +62,7 @@ export async function runDelivery({ root, cwd, issue, delivery, outputs, report,
   }, { cwd, env, onLine });
   const details = lines.slice(-32).join("\n").slice(-8000);
   if (exitCode !== 0 || !verified || verified.branch !== current() || verified.commit !== git(cwd, ["rev-parse", "--verify", "HEAD"])) {
-    return { error: `Hook shipper terminou com código ${exitCode ?? "indisponível"}.\n${details}`, verified };
+    return { error: `Hook shipper terminou com código ${exitCode ?? "indisponível"}.\n${details}` };
   }
   return { verified, details };
 }

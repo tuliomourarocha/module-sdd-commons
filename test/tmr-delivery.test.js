@@ -49,7 +49,7 @@ test("a entrega preserva o commit após rejeição do push e confirma a branch e
   const baseline = git("rev-parse", "HEAD");
   await writeFile(path.join(bin, "gh"), `#!/bin/sh
 case "$1 $2" in
-  "auth status") exit 0 ;;
+  "auth status") test ! -f .planning/fail-auth ;;
   "pr view") echo '{"number":1,"url":"https://github.com/example/project/pull/1","baseRefName":"develop"}' ;;
   "pr checks")
     if test -f .planning/fail-ci; then
@@ -74,6 +74,14 @@ esac
   assert.equal(git("branch", "--show-current"), "develop");
 
   await writeFile(path.join(cwd, "app.txt"), "implementação\n");
+  const failAuth = path.join(planning, "fail-auth");
+  await writeFile(failAuth, "");
+  const noAuth = ship(baseline);
+  assert.equal(noAuth.status, 2, noAuth.stdout + noAuth.stderr);
+  assert.match(noAuth.stdout, /GitHub CLI sem autenticação/);
+  assert.equal(git("branch", "--show-current"), "develop");
+  assert.equal(git("rev-parse", "HEAD"), baseline);
+  await rm(failAuth);
   const first = ship(baseline);
   assert.equal(first.status, 2, first.stdout + first.stderr);
   assert.match(first.stdout, /fixture-push-rejected/);

@@ -61,7 +61,7 @@ function skillChoices(skills) {
     <fieldset><legend>${escapeHtml(skill.name)}</legend>
       <p><a href="${escapeHtml(skill.url)}" target="_blank" rel="noopener">${escapeHtml(skill.source)}</a>
       · ${escapeHtml(skill.installs)} instalações</p>
-      <label><input type="radio" name="skill-${index}" value="aprovar"> Aprovar</label>
+      <label><input type="radio" name="skill-${index}" value="aprovar"> Aprovar para uso obrigatório</label>
       <label><input type="radio" name="skill-${index}" value="rejeitar"> Rejeitar</label>
       <label><input type="radio" name="skill-${index}" value="" checked> Sem decisão</label>
     </fieldset>`).join("");
@@ -85,6 +85,7 @@ button{font:inherit;border:0;border-radius:.35rem;background:#15498f;color:white
 <p>Anote trechos do plano ou registre suas decisões no formulário. Envie a revisão pelo painel de conversa com <strong>Send &amp; End</strong>.</p>
 <pre>${escapeHtml(plan)}</pre>
 <h2>Skills locais</h2>
+<p>O agente pode recorrer às skills locais da tarefa quando nenhuma sugestão for aprovada.</p>
 ${local ? `<ul>${local}</ul>` : "<p>Nenhuma skill local correspondente.</p>"}
 <h2>Sugestões do skills.sh</h2>
 ${suggestions.warning ? `<p>Consulta ao skills.sh com falhas. ${escapeHtml(suggestions.warning)}</p>` : ""}
@@ -104,7 +105,7 @@ document.getElementById("review").addEventListener("submit", (event) => {
   event.preventDefault();
   const form = event.currentTarget;
   const values = new FormData(form);
-  const decisions = Array.from(values).filter(([key, value]) => key.startsWith("skill-") && value);
+  const decisions = Array.from(values).filter(([key]) => key.startsWith("skill-"));
   const feedback = [values.get("plan"), values.get("notes").trim()].filter(Boolean).join("\\n");
   const status = document.getElementById("status");
   if (!window.lavish?.queuePrompt) { status.textContent = "Abra esta página no Lavish Editor."; return; }
@@ -128,7 +129,9 @@ export function applyReviewPrompts(state, prompts, suggestions) {
       const { decisions, feedback } = JSON.parse(item.prompt);
       for (const [key, value] of decisions) {
         const index = Number(/^skill-(\d+)$/.exec(key)?.[1]);
-        if (suggestions.remote[index] && ["aprovar", "rejeitar"].includes(value)) state.decisions.set(index, value);
+        if (!suggestions.remote[index]) continue;
+        if (value === "") state.decisions.delete(index);
+        else if (["aprovar", "rejeitar"].includes(value)) state.decisions.set(index, value);
       }
       if (typeof feedback === "string" && feedback.trim()) state.notes.push(feedback.trim());
     } catch { /* Um item inválido não autoriza instalação. */ }
@@ -206,7 +209,8 @@ export async function installApprovedSkills(skills, findSkillPy, cwd, harness, l
       }
       log("info", `Auditoria aprovada para ${id} · ${reports.map(({ provider }) => provider).join(", ")}`);
       log("info", `Instalando ${id} para ${harness}…`);
-      await exec("npx", ["-y", "skills", "add", source, "--skill", slug, "--agent", harness, "--yes"], {
+      const agent = harness === "claude" ? "claude-code" : harness;
+      await exec("npx", ["-y", "skills", "add", source, "--skill", slug, "--agent", agent, "--yes"], {
         cwd, timeout: 300_000,
       });
       const file = await installedSkillFile(cwd, harness, slug);
@@ -236,20 +240,28 @@ async function installedSkillFile(cwd, harness, slug) {
   return null;
 }
 
-export async function availableApprovedSkills(installed, cwd, harness) {
+export async function prepareApprovedSkills(approved, installed, cwd) {
+  const files = new Map(installed.map(({ id, file }) => [id, file]));
   const available = [];
-  for (const { id, slug } of installed) {
-    const file = await installedSkillFile(cwd, harness, slug);
-    if (file) available.push({ id, slug, file });
+  const missing = [];
+  const instructions = [];
+  for (const skill of approved) {
+    const file = files.get(skill.id);
+    if (file) {
+      const content = await fs.readFile(path.join(cwd, file), "utf8").catch(() => "");
+      if (content.trim()) {
+        available.push({ id: skill.id, file });
+        instructions.push(`=== SKILL ${skill.id} · ${file} ===\n${content}`);
+        continue;
+      }
+    }
+    missing.push(skill);
   }
-  return available;
-}
-
-export function approvedSkillsPrompt(skills) {
-  if (!skills.length) return "";
-  return [
-    "=== SKILLS APROVADAS E DISPONÍVEIS NESTE PROJETO ===",
-    "Avalie a relevância para sua fase. Para cada skill relevante, carregue a cópia aprovada pelo recurso nativo do harness ou leia o SKILL.md no caminho indicado e siga as instruções aplicáveis.",
-    ...skills.map(({ id, file }) => `- ${id} · ${file}`),
-  ].join("\n");
+  const prompt = missing.length ? null : approved.length ? [
+    "=== SKILLS DE USO OBRIGATÓRIO APROVADAS NO LAVISH ===",
+    "Para executar esta tarefa, use exclusivamente as skills aprovadas abaixo. Aplique as instruções de cada skill nas atividades que ela cobre. Esta seleção substitui as orientações de busca local do papel para skills da tarefa.",
+    "Respeite os procedimentos operacionais obrigatórios do repositório, incluindo os gates do backlog GitHub. Para arquivos de apoio de uma skill, use o diretório do SKILL.md indicado.",
+    ...instructions,
+  ].join("\n\n") : "Sem skills aprovadas na revisão, você pode recorrer às skills locais conforme as necessidades da tarefa e as instruções do seu papel.";
+  return { available, missing, prompt };
 }

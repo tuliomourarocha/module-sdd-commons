@@ -3,8 +3,8 @@ Repositório central para armazenamento, versionamento e gerenciamento de artefa
 
 ## Instalação
 
-A instalação baixa **apenas a pilha ACP** (rtk, codegraph/ast-grep, lavish-axi,
-adaptador codex-acp e o próprio opencode). Os **artefatos da squad** (agents,
+A instalação baixa **a pilha ACP** (RTK, CodeGraph/ast-grep, lavish-axi,
+OpenCode e adaptadores Codex e Claude Code). Os **artefatos da squad** (agents,
 skills, commands, hooks, plugins) e os **MCPs** são instalados no momento da
 execução, pelo wizard TMR, para o harness que você escolher lá.
 
@@ -16,7 +16,7 @@ npx --yes github:tuliomourarocha/module-sdd-commons#main --codex --with-artifact
 
 | Modo | O que instala |
 | --- | --- |
-| **default (ACP-only)** | Pilha ACP: rtk + codegraph/ast-grep + lavish + adaptador codex-acp + opencode |
+| **default (ACP-only)** | Pilha ACP: RTK, CodeGraph/ast-grep, Lavish, OpenCode e adaptadores Codex e Claude Code |
 | `--with-artifacts` + plataforma | Tudo acima **+ artefatos da squad** no alvo (agents/skills/commands/hooks/plugins) — caminho legado; o normal é deixar o TMR instalar no run |
 
 Quem instala os artefatos em runtime é o `sdd-acp` (passo 2 do wizard), via
@@ -54,7 +54,7 @@ sessão. O histórico recente fica em memória e pode ser exportado pela página
 
 ### Fluxo no navegador
 
-1. Clique em **Nova execução**, escolha OpenCode ou Codex e decida se deseja
+1. Clique em **Nova execução**, escolha OpenCode, Codex ou Claude Code e decida se deseja
    instalar ou atualizar os artefatos da squad. Se houver estado em `.planning/`,
    a página lista os arquivos antes de pedir confirmação para limpar.
 2. Informe a issue por link, `owner/repo#N` ou `#N` no repositório atual. O TMR
@@ -75,13 +75,20 @@ Logs mostra os comandos e permite pausar a atualização, filtrar por
 primeira fase. A sessão recebe o MCP do CodeGraph diretamente e o terminal
 do harness usa seu hook nativo do RTK.
 
+No Codex, o console pede autorização para o hook `rtk hook codex` na primeira
+sessão. A aprovação fica vinculada ao hash do hook. O log mostra cada decisão
+observada, inclusive quando o comando passa sem reescrita. Quando o Codex usa
+o modo padrão, o ACP encaminha ao console pedidos de aprovação de ações como
+o acesso à rede por `git` ou `gh`.
+
 ### Bootstrap automático
 
 O console verifica as dependências no início da execução e pode baixar
-`codegraph`, `rtk` e `opencode` quando necessários. Use `--no-ensure` para pular
+`codegraph`, `rtk` e o adaptador ou CLI do harness escolhido. Use `--no-ensure` para pular
 essa etapa. `lavish-axi` atende ao modo independente `sdd-acp client --ui lavish`. O instalador da squad também os baixa
 (`--no-rtk`/`--no-codegraph`/`--no-lavish`/`--no-acp` para pular). Configure `gh auth login` e autentique
-o harness escolhido com `opencode auth login` ou `codex login` antes da primeira execução.
+o harness escolhido com `opencode auth login`, `codex login` ou `claude auth login`
+antes da primeira execução.
 | Claude Code | `rtk init --global` | Hook nativo `PreToolUse` + patch no `settings.json` |
 | Codex | `rtk init --global --codex` | Hook `PreToolUse` (`updatedInput`) + `RTK.md` em `~/.codex` |
 

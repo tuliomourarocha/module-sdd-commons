@@ -988,6 +988,9 @@ def main():
         if code != 0 or not new_commits.strip():
             print(f"❌ Git commit: nenhum arquivo ou commit da entrega desde o início do ciclo {err}".strip())
             sys.exit(2)
+    if delivery and not gh_auth_ok(repo)[0]:
+        print("❌ GitHub CLI sem autenticação para abrir PR e sincronizar a issue. Verifique `gh auth status`.")
+        sys.exit(2)
     context = load_context(args.context_file) if args.context_file else {}
 
     # commit message
@@ -1058,9 +1061,6 @@ def main():
             print(f"❌ Git push: {error}")
             sys.exit(2)
         print("SDD_DELIVERY_VERIFIED " + json.dumps({"branch": branch, "commit": head}), flush=True)
-        if not gh_auth_ok(repo)[0]:
-            print("❌ GitHub CLI sem autenticação para abrir PR e sincronizar a issue. Execute gh auth login.")
-            sys.exit(2)
 
     # 3. Gera HANDOFF e STATE (sempre, mesmo se git falhou)
     handoff_md = generate_handoff(repo, git_info, context, args, branch_prep)

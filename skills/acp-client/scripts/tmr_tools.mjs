@@ -2,12 +2,17 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import { findExecutable } from "./acp_agents.mjs";
 
 const graphEnv = { ...process.env, CODEGRAPH_TELEMETRY: "0", CODEGRAPH_NO_UPDATE_CHECK: "1" };
-const graphMcpEnv = [
-  { name: "CODEGRAPH_TELEMETRY", value: "0" },
-  { name: "CODEGRAPH_NO_UPDATE_CHECK", value: "1" },
-];
+
+export function codegraphServer(cwd) {
+  const command = findExecutable("codegraph");
+  if (!command) return null;
+  const env = ["PATH", "CODEGRAPH_TELEMETRY", "CODEGRAPH_NO_UPDATE_CHECK", "CODEGRAPH_DIR"]
+    .filter((name) => graphEnv[name] !== undefined).map((name) => ({ name, value: graphEnv[name] }));
+  return { name: "codegraph", command, args: ["serve", "--mcp", "--path", cwd], env };
+}
 
 async function command(bin, args, { cwd, env, onTool, label = [bin, ...args].join(" "), showOutput = false, timeout = 60000 }) {
   const report = (status) => onTool(label, status);
@@ -42,42 +47,60 @@ async function command(bin, args, { cwd, env, onTool, label = [bin, ...args].joi
   }
 }
 
-function rtkSetup(harness, cwd) {
-  const args = ["init", "--show", harness === "codex" ? "--codex" : "--opencode"];
-  const config = spawnSync("rtk", args, { cwd, encoding: "utf8", timeout: 5000 });
-  const hook = harness === "codex"
-    ? /\[ok\] (?:Local|Global) hook:/
-    : /\[ok\] OpenCode: plugin installed/;
-  return config.status === 0 && hook.test(config.stdout);
+const rtkIntegration = {
+  opencode: {
+    show: ["--opencode"], hook: /\[ok\] OpenCode: plugin installed/,
+    install: ["--global", "--opencode", "--no-patch"],
+  },
+  claude: {
+    show: [], hook: /\[ok\] settings\.json: RTK hooks configured/,
+    install: ["--global", "--auto-patch"],
+  },
+};
+
+async function prepareRtk(harness, opts, ask) {
+  if (process.env.RTK_DISABLED === "1") return false;
+  try {
+    await command("rtk", ["hook", harness, "--help"], opts);
+    // O Codex revisa seu hook de sessão pelo ACP, depois de iniciar o adaptador.
+    if (harness === "codex") return true;
+    const { show, hook, install } = rtkIntegration[harness];
+    const isConfigured = () => {
+      const config = spawnSync("rtk", ["init", "--show", ...show], { cwd: opts.cwd, encoding: "utf8", timeout: 5000 });
+      return config.status === 0 && hook.test(config.stdout);
+    };
+    if (isConfigured()) return true;
+    if (await ask(`Vincular o RTK ao ${harness}?`, "s", "O RTK atualizará a configuração do usuário deste harness.")) {
+      await command("rtk", ["init", ...install, "--hook-only", "--no-trust-filters"], { ...opts, showOutput: true });
+      if (isConfigured()) return true;
+      throw new Error(`O vínculo nativo com ${harness} não foi encontrado após a configuração.`);
+    }
+  } catch (error) {
+    console.error(`RTK indisponível · ${error.message}`);
+  }
+  return false;
 }
 
 export async function prepareTools({ harness, cwd, ask, onTool }) {
   const opts = { cwd, onTool };
-  if (process.env.RTK_DISABLED === "1") throw new Error("RTK está desativado por RTK_DISABLED=1. Habilite-o antes de executar.");
-  await command("rtk", ["hook", harness, "--help"], opts);
-  if (!rtkSetup(harness, cwd)) {
-    const flags = harness === "opencode" ? ["--global", "--opencode"] : ["--codex"];
-    if (!await ask(`Vincular o RTK ao ${harness}?`, "s", harness === "opencode"
-      ? "O RTK instalará seu plugin na configuração do usuário do OpenCode."
-      : "O RTK instalará o hook do Codex neste projeto. O Codex pode solicitar a revisão do hook.")) return null;
-    await command("rtk", ["init", ...flags, "--hook-only", "--no-patch", "--no-trust-filters"], { ...opts, showOutput: true });
-    if (!rtkSetup(harness, cwd)) throw new Error(`O vínculo nativo do RTK com ${harness} não foi encontrado após a configuração.`);
-  }
+  const rtk = await prepareRtk(harness, opts, ask);
+  const mcpServer = codegraphServer(cwd);
+  if (!mcpServer) console.error("CodeGraph indisponível · executável ausente no PATH.");
 
   const graph = { ...opts, env: graphEnv };
   const index = path.resolve(cwd, process.env.CODEGRAPH_DIR || ".codegraph");
   const indexed = await fs.stat(index).then((entry) => entry.isDirectory()).catch(() => false);
-  try {
+  if (mcpServer) try {
     if (!indexed) await command("codegraph", ["init", "--yes", "--local-only", cwd], { ...graph, timeout: 180000 });
     await command("codegraph", ["status", cwd], { ...graph, showOutput: true });
   } catch (error) {
     console.error(`Índice do CodeGraph indisponível · ${error.message}`);
   }
 
-  const args = ["serve", "--mcp", "--path", cwd];
   return {
-    mcpServer: { name: "codegraph", command: "codegraph", args, env: graphMcpEnv },
+    rtk, mcpServer,
     async semanticContext(title) {
+      if (!mcpServer) return "";
       try {
         return await command("codegraph", ["context", "--path", cwd, "--max-nodes", "12", "--", title], { ...graph, label: "codegraph context · issue" });
       } catch (error) {
