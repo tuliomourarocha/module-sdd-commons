@@ -601,17 +601,20 @@ async function main() {
 
   const prepareSkills = async () => {
     let selection = await review.prepareApprovedSkills(approvedSkills, installedSkills, cwd);
+    let failures = new Map();
     const retryable = selection.missing.filter(({ source }) => source);
     if (retryable.length) {
-      const installed = await review.installApprovedSkills(retryable, REVIEW_FIND_SKILL, cwd, harness, input.log);
+      const result = await review.installApprovedSkills(retryable, REVIEW_FIND_SKILL, cwd, harness, input.log);
+      failures = result.failures;
       const updates = new Map(installedSkills.map((skill) => [skill.id, skill]));
-      for (const skill of installed) updates.set(skill.id, skill);
+      for (const skill of result.installed) updates.set(skill.id, skill);
       installedSkills = [...updates.values()];
       checkpoint();
       selection = await review.prepareApprovedSkills(approvedSkills, installedSkills, cwd);
     }
     availableSkills = selection.available;
-    return selection;
+    const error = selection.missing.map(({ id }) => failures.get(id) ?? `SKILL.md indisponível no projeto · ${id}`).join("\n");
+    return { prompt: selection.prompt, error };
   };
 
   const runAgent = async (role, context, instructions = "") => {
@@ -639,10 +642,8 @@ async function main() {
       statuses[role] = "running";
       metrics.start(role);
       publish();
-      const { prompt: skillsPrompt, missing } = await prepareSkills();
-      if (missing.length) {
-        return { error: `Skills obrigatórias indisponíveis · ${missing.map(({ id }) => id).join(", ")}. Confira a auditoria e a instalação no log.` };
-      }
+      const { prompt: skillsPrompt, error } = await prepareSkills();
+      if (error) return { error };
       phaseText.set(role, "");
       catalog = undefined;
       const result = await runPhase({
@@ -716,11 +717,19 @@ async function main() {
       input.setRole(role);
       statuses[role] = "waiting";
       publish();
-      if (!(await askYN(`Iniciar o agente ${role}?`, "s", ROLE_DESC[role]))) return "cancelled";
+      let phaseApproved = false;
       let shipperReady = false;
       const settled = await settleStage({
         resumeContext: blocker?.role === role ? blocker.error : "",
         async run(previous) {
+          if (!phaseApproved) {
+            const { error } = await prepareSkills();
+            if (error) return { error };
+            statuses[role] = "waiting";
+            publish();
+            if (!(await askYN(`Iniciar o agente ${role}?`, "s", ROLE_DESC[role]))) return null;
+            phaseApproved = true;
+          }
           const context = [contextFor(), previous && `=== RETOMADA ===\n${previous}`].filter(Boolean).join("\n\n");
           if (role !== "shipper" || !shipperReady) {
             const result = await runAgent(role, context);

@@ -28,10 +28,13 @@ supervisor e escolha um modelo por fase, salvo quando `--model` estiver definido
 A página reúne permissões ACP, mensagens ao agente, logs e métricas por fase.
 Ao fim do planner, o console abre um HTML temporário no Lavish Editor com o plano
 e sugestões de skills.sh baseadas na issue. Enfileire decisões e observações e
-use **Send & End** para concluir. Skills remotas aprovadas passam pela auditoria
-pública antes da instalação e são obrigatórias nas fases seguintes. O console
-carrega o conteúdo das aprovadas no contexto do agente e bloqueia a fase se
-alguma estiver indisponível. Com a seleção vazia, o agente pode recorrer às
+use **Send & End** para concluir. Antes de pedir a confirmação da fase seguinte,
+o console consulta a auditoria no skills.sh, instala as skills aprovadas no
+projeto e verifica os arquivos `SKILL.md`. Ressalvas (`warn`) aparecem no log.
+Uma auditoria reprovada ou indisponível bloqueia a instalação. O console mostra
+a causa da falha e permite tentar novamente antes de iniciar o agente. As skills
+instaladas são obrigatórias nas fases seguintes e seu conteúdo segue no contexto
+do agente. Com a seleção vazia, o agente pode recorrer às
 skills locais da tarefa. O feedback do plano segue para o builder. No
 console, o feedback da auditoria pode iniciar mais um turno do supervisor.
 Harnesses com steering nativo recebem mensagens durante o turno. Os demais

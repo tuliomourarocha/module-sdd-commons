@@ -154,6 +154,46 @@ test("carrega as skills aprovadas e só permite o fallback local com a seleção
   assert.doesNotMatch(empty.prompt, /Instruções da segunda aprovada/);
 });
 
+test("audita a seleção e instala no projeto as skills aprovadas com ressalvas", async (t) => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "sdd-test-install-skills-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(path.join(cwd, "audit.py"), `import json, sys
+skill_id = sys.argv[2]
+status = "fail" if skill_id.endswith("/blocked") else "warn"
+print(json.dumps({"audit": {"id": skill_id, "audits": [{"provider": "Scanner", "status": status}]}}))
+`);
+  await writeFile(path.join(cwd, "npx"), `#!/usr/bin/env node
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+assert.deepEqual(process.argv.slice(2), ["-y", "skills", "add", "owner/repo", "--skill", "Example Skill",
+  "--rename", "example", "--agent", "claude-code", "--copy", "--yes"]);
+fs.mkdirSync(".claude/skills/example", { recursive: true });
+fs.writeFileSync(".claude/skills/example/SKILL.md", "Instruções instaladas");
+fs.writeFileSync("skills-lock.json", JSON.stringify({ skills: { example: { source: "owner/repo" } } }));
+`, { mode: 0o700 });
+  const module = new URL("../skills/acp-client/scripts/tmr_review.mjs", import.meta.url).href;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { installApprovedSkills, prepareApprovedSkills } from ${JSON.stringify(module)};
+    const skills = [
+      { id: "owner/repo/example", source: "owner/repo", slug: "example", name: "Example Skill" },
+      { id: "owner/repo/blocked", source: "owner/repo", slug: "blocked" },
+    ];
+    const logs = [];
+    const { installed, failures } = await installApprovedSkills(skills, "audit.py", process.cwd(), "claude",
+      (level, message) => logs.push({ level, message }));
+    const ready = await prepareApprovedSkills(skills.slice(0, 1), installed, process.cwd());
+    console.log(JSON.stringify({ ready, failures: [...failures], logs }));
+  `], { cwd, env: { ...process.env, PATH: `${cwd}${path.delimiter}${process.env.PATH}` }, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  const { ready, failures, logs } = JSON.parse(result.stdout);
+  assert.deepEqual(ready.available, [{ id: "owner/repo/example", file: ".claude/skills/example/SKILL.md" }]);
+  assert.deepEqual(ready.missing, []);
+  assert.match(ready.prompt, /Instruções instaladas/);
+  assert.deepEqual(failures, [["owner/repo/blocked", "Auditoria do skills.sh de owner/repo/blocked · Scanner (fail)"]]);
+  assert.ok(logs.some(({ level, message }) => level === "warn" && message.includes("Scanner (warn)")));
+  assert.ok(!logs.some(({ message }) => message.startsWith("Instalando owner/repo/blocked")));
+});
+
 test("parar o agente encerra pergunta pendente e aciona cancelamento da fase", async (t) => {
   const moduleUrl = new URL("../skills/acp-client/scripts/tmr_web_input.mjs", import.meta.url).href;
   const script = `import * as input from ${JSON.stringify(moduleUrl)};

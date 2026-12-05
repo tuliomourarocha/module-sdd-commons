@@ -197,47 +197,65 @@ export async function runLavishReview(html, onPrompts, { log, onOpen, reconnect 
 
 export async function installApprovedSkills(skills, findSkillPy, cwd, harness, log) {
   const installed = [];
-  for (const { id, source, slug } of skills) {
+  const failures = new Map();
+  for (const { id, source, slug, name } of skills) {
+    let step = "Auditoria do skills.sh";
     try {
+      if (!/^[a-z0-9][\w.-]*\/[a-z0-9][\w.-]*$/i.test(source) ||
+          !/^[a-z0-9][\w.-]*$/i.test(slug) || id !== `${source}/${slug}`) {
+        throw new Error("identificador da skill inválido");
+      }
       log("info", `Auditando ${id}…`);
       const { stdout } = await exec("python3", [findSkillPy, "--audit", id, "--json"], { cwd, timeout: 30_000 });
       const audit = JSON.parse(stdout).audit;
       const reports = audit?.audits;
-      if (audit?.id !== id || !reports?.length || reports.some(({ status }) => status !== "pass")) {
-        log("warn", `Auditoria de ${id} sem aprovação de todos os relatórios disponíveis.`);
-        continue;
+      if (audit?.id !== id || !Array.isArray(reports) || !reports.length) {
+        throw new Error("nenhum relatório de auditoria encontrado para a skill aprovada");
       }
-      log("info", `Auditoria aprovada para ${id} · ${reports.map(({ provider }) => provider).join(", ")}`);
+      const verdicts = reports.map(({ provider, status }) => `${provider} (${status})`).join(", ");
+      if (reports.some(({ status }) => !["pass", "warn"].includes(status))) {
+        throw new Error(verdicts);
+      }
+      log(reports.some(({ status }) => status === "warn") ? "warn" : "info", `Auditoria de ${id} · ${verdicts}`);
+
+      step = "Instalação local";
       log("info", `Instalando ${id} para ${harness}…`);
       const agent = harness === "claude" ? "claude-code" : harness;
-      await exec("npx", ["-y", "skills", "add", source, "--skill", slug, "--agent", agent, "--yes"], {
-        cwd, timeout: 300_000,
-      });
-      const file = await installedSkillFile(cwd, harness, slug);
-      if (!file) throw new Error("SKILL.md não encontrado no projeto");
+      const selector = /^[a-z0-9][a-z0-9_. -]*$/i.test(name ?? "") ? name : slug;
+      const directory = slug.toLowerCase();
+      await exec("npx", ["-y", "skills", "add", source, "--skill", selector, "--rename", directory,
+        "--agent", agent, "--copy", "--yes"], { cwd, timeout: 300_000 });
+      const lock = JSON.parse(await fs.readFile(path.join(cwd, "skills-lock.json"), "utf8"));
+      if (lock.skills?.[directory]?.source?.toLowerCase() !== source.toLowerCase()) {
+        throw new Error("o instalador não registrou a fonte aprovada em skills-lock.json");
+      }
+      const file = await installedSkillFile(cwd, harness, directory);
+      if (!file) throw new Error("SKILL.md ausente ou vazio no projeto");
       installed.push({ id, slug, file });
       log("info", `Skill disponível · ${id} · ${file}`);
     } catch (error) {
-      log("warn", `Falha na auditoria ou instalação de ${id} · ${error.killed ? "tempo excedido" : error.code ?? error.message}`);
+      const stderr = error.stderr?.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").trim();
+      const detail = error.killed ? "tempo excedido" : stderr?.slice(-600) || error.message;
+      const failure = `${step} de ${id} · ${detail}`;
+      failures.set(id, failure);
+      log("warn", failure);
     }
   }
-  return installed;
+  return { installed, failures };
 }
 
-async function installedSkillFile(cwd, harness, slug) {
-  if (!/^[A-Za-z0-9][\w.-]*$/.test(slug)) return null;
-  for (const root of [".agents", `.${harness}`]) {
-    for (const name of new Set([slug, slug.toLowerCase()])) {
-      const file = `${root}/skills/${name}/SKILL.md`;
-      try {
-        const absolute = path.join(cwd, file);
-        if (!(await fs.stat(absolute)).isFile()) continue;
-        await fs.access(absolute);
-        return file;
-      } catch { /* tente a próxima pasta do harness */ }
-    }
+async function installedSkillFile(cwd, harness, directory) {
+  const roots = harness === "codex" ? [".agents"] : [`.${harness}`, ".agents"];
+  for (const root of roots) {
+    const file = `${root}/skills/${directory}/SKILL.md`;
+    if (await readSkill(cwd, file)) return file;
   }
   return null;
+}
+
+async function readSkill(cwd, file) {
+  const content = await fs.readFile(path.join(cwd, file), "utf8").catch(() => "");
+  return content.trim() ? content : null;
 }
 
 export async function prepareApprovedSkills(approved, installed, cwd) {
@@ -248,8 +266,8 @@ export async function prepareApprovedSkills(approved, installed, cwd) {
   for (const skill of approved) {
     const file = files.get(skill.id);
     if (file) {
-      const content = await fs.readFile(path.join(cwd, file), "utf8").catch(() => "");
-      if (content.trim()) {
+      const content = await readSkill(cwd, file);
+      if (content) {
         available.push({ id: skill.id, file });
         instructions.push(`=== SKILL ${skill.id} · ${file} ===\n${content}`);
         continue;
