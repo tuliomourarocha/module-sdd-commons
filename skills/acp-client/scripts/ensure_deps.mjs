@@ -20,59 +20,66 @@
  * --no-ensure ou env ACP_SKIP_ENSURE=1). Instalação é falha-em-aberto:
  * dependência que falha não derruba o run — vira warning + hint.
  */
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { AGENT_PRESETS, findExecutable } from "./acp_agents.mjs";
 
-const BIN = (name, args) => {
+const exec = promisify(execFile);
+const firstLine = (value) => value.trim().split("\n")[0];
+
+async function probe(name, args = ["--version"]) {
   try {
-    return spawnSync(name, args, { encoding: "utf8", timeout: 15_000 });
-  } catch {
-    return null;
+    return await exec(name, args, { encoding: "utf8", timeout: 15_000 });
+  } catch (error) {
+    return { stdout: error.stdout ?? "", stderr: error.stderr ?? "", error };
   }
-};
+}
 
-const installed = (name, args = ["--version"]) => {
-  const r = BIN(name, args);
-  if (r?.status === 0) return (r.stdout || r.stderr || "").trim().split("\n")[0];
-  return null;
-};
+function versionOf({ stdout, stderr, error }) {
+  return error ? null : firstLine(stdout || stderr);
+}
 
-const npm = () => installed("npm", ["--version"]) ? "npm" : null;
-const brew = () => installed("brew", ["--version"]) ? "brew" : null;
+async function checkDependency({ id, versionArgs, validate }) {
+  const executable = findExecutable(id);
+  const result = await probe(id, versionArgs);
+  let version = versionOf(result);
+  if (version && validate) version = await validate(version);
+  return { version, result, executable };
+}
 
-function checkError(name, args = ["--version"]) {
-  const result = BIN(name, args);
-  const detail = String(result?.stderr || result?.error?.message || result?.stdout || `código ${result?.status ?? "desconhecido"}`).trim().split("\n")[0];
+function checkError(name, { stdout, stderr, error }) {
+  const failure = typeof error?.code === "number" ? `código ${error.code}` : error?.message;
+  const detail = firstLine(stderr || stdout || failure || "código desconhecido");
   return `${name} existe no PATH, mas não iniciou: ${detail}`;
 }
+
+const npmInstall = async (pkg, log, opts) =>
+  run(versionOf(await probe("npm")) ? ["npm", "install", "-g", pkg] : null, log, opts);
 
 const DEPS = [
   {
     id: "lavish-axi",
-    check: () => installed("lavish-axi"),
-    install: (log, o) => run(npm() ? ["npm", "install", "-g", "lavish-axi"] : null, log, o),
+    install: (log, o) => npmInstall("lavish-axi", log, o),
     fallbackHint: "npx -y lavish-axi (AXI: funciona on-demand sem install global)",
     required: false,
   },
   {
     id: "codegraph",
-    check: () => installed("codegraph"),
-    install: (log, o) => run(npm() ? ["npm", "install", "-g", "@colbymchenry/codegraph"] : null, log, o),
+    install: (log, o) => npmInstall("@colbymchenry/codegraph", log, o),
     fallbackHint: "opencode mcp add codegraph --env CODEGRAPH_TELEMETRY=0 -- codegraph serve --mcp",
     required: false,
   },
   {
     id: "rtk",
     // rtk correto valida com `rtk gain` (dashboard) — descarta o Rust Type Kit homônimo
-    check: () => {
-      const v = installed("rtk");
-      if (!v) return null;
-      const gain = BIN("rtk", ["gain"]);
-      const detail = String(gain?.stderr || gain?.error?.message || "erro desconhecido").trim().split("\n")[0];
-      return gain?.status === 0 ? v : `${v} (aviso: 'rtk gain' falhou: ${detail})`;
+    validate: async (version) => {
+      const { stderr, error } = await probe("rtk", ["gain"]);
+      if (!error) return version;
+      const detail = firstLine(stderr || (typeof error.code === "number" ? "erro desconhecido" : error.message));
+      return `${version} (aviso: 'rtk gain' falhou: ${detail})`;
     },
-    install: (log, o) => {
-      if (brew()) return run(["brew", "install", "rtk-ai/tap/rtk"], log, o);
+    install: async (log, o) => {
+      if (versionOf(await probe("brew"))) return run(["brew", "install", "rtk-ai/tap/rtk"], log, o);
       log("sem brew — usando installer oficial (curl)");
       return run(["sh", "-c", "curl -fsSL raw.githubusercontent.com/rtk-ai/rtk/master/install.sh | sh"], log, o);
     },
@@ -81,7 +88,6 @@ const DEPS = [
   },
   {
     id: "opencode",
-    check: () => installed("opencode"),
     install: (log, o) => {
       log("instalando opencode via installer oficial…");
       return run(["sh", "-c", "curl -fsSL https://opencode.ai/install | bash"], log, o);
@@ -92,8 +98,7 @@ const DEPS = [
   ...[AGENT_PRESETS.codex, AGENT_PRESETS.claude].map(({ command, pkg, platform }) => ({
     id: command,
     versionArgs: platform === "claude" ? ["--cli", "--version"] : ["--version"],
-    check() { return installed(command, this.versionArgs); },
-    install: (log, o) => run(npm() ? ["npm", "install", "-g", pkg] : null, log, o),
+    install: (log, o) => npmInstall(pkg, log, o),
     fallbackHint: `npx -y ${pkg}`,
     required: false,
   })),
@@ -115,19 +120,26 @@ function run(cmd, log, { inherit = false } = {}) {
   }
 }
 
-export function ensureDeps({ only = null, exclude = [], doctor = false, log = console.error, inherit = true } = {}) {
+export async function ensureDeps({ only = null, exclude = [], doctor = false, log = console.error, inherit = true } = {}) {
   const deps = DEPS.filter((dep) => !exclude.includes(dep.id) && (!only || dep.id.startsWith(only)));
+  const checks = await Promise.all(deps.map(checkDependency));
   const results = [];
-  for (const dep of deps) {
-    let version = dep.check();
+  for (const [index, dep] of deps.entries()) {
+    const checked = checks[index];
+    let { version, result } = checked;
+    const executable = !version && findExecutable(dep.id);
+    // Uma instalação anterior pode ter disponibilizado o executável após a sondagem.
+    if (executable && executable !== checked.executable) {
+      ({ version, result } = await checkDependency(dep));
+    }
     let action = "ok";
-    if (!version && findExecutable(dep.id)) {
+    if (!version && executable) {
       action = "falhou";
-      log(`[ensure-deps] ${checkError(dep.id, dep.versionArgs)}. Verifique permissões e configuração; a instalação não será repetida.`);
+      log(`[ensure-deps] ${checkError(dep.id, result)}. Verifique permissões e configuração; a instalação não será repetida.`);
     } else if (!version && !doctor) {
       log(`[ensure-deps] ${dep.id} ausente — instalando…`);
-      const r = dep.install((s) => log(`[ensure-deps] ${dep.id}: ${s}`), { inherit });
-      version = dep.check();
+      const r = await dep.install((s) => log(`[ensure-deps] ${dep.id}: ${s}`), { inherit });
+      ({ version } = await checkDependency(dep));
       action = r.ok && version ? "instalado" : "falhou";
       if (action === "falhou") log(`[ensure-deps] ${dep.id} NÃO instalado (${r.error ?? "?"}). Hint: ${dep.fallbackHint}`);
     } else if (!version && doctor) {
@@ -146,7 +158,7 @@ if (isMain) {
   const only = a.includes("--only") ? a[a.indexOf("--only") + 1] : null;
   const doctor = a.includes("--doctor");
   const json = a.includes("--json");
-  const results = ensureDeps({ only, doctor });
+  const results = await ensureDeps({ only, doctor });
   if (json) console.log(JSON.stringify(results));
   const blocked = results.some((r) => r.required && !r.version);
   process.exit(blocked ? 4 : 0);

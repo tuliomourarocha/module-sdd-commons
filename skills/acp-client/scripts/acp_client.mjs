@@ -495,12 +495,12 @@ async function main() {
   // bootstrap de dependências: lavish-axi + codegraph + rtk + opencode
   // (idempotente, instala o que falta; --no-ensure ou ACP_SKIP_ENSURE=1 pula)
   if (opts.doctor) {
-    const results = ensureDeps({ doctor: true });
+    const results = await ensureDeps({ doctor: true });
     if (opts.json) console.log(JSON.stringify(results));
     process.exit(results.some((r) => r.required && !r.version) ? 4 : 0);
   }
   if (!noEnsure) {
-    ensureDeps({ exclude: depsExcludedFor(opts.command ? null : opts.agent), log: (s) => rendererJsonLog(opts, s) });
+    await ensureDeps({ exclude: depsExcludedFor(opts.command ? null : opts.agent), log: (s) => rendererJsonLog(opts, s) });
   }
 
   if (!withinRoots(opts.cwd, [path.resolve(opts.cwd)])) fail("--cwd inválido", 2);

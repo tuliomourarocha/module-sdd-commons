@@ -518,7 +518,7 @@ async function main() {
   input.send({ type: "state", data: { harness } });
   const noEnsure = argv.includes("--no-ensure") || process.env.ACP_SKIP_ENSURE === "1";
   if (!noEnsure) {
-    ensureDeps({ inherit: false, exclude: depsExcludedFor(harness),
+    await ensureDeps({ inherit: false, exclude: depsExcludedFor(harness),
       log: (message) => input.log(/falhou|NÃO instalado|não iniciou|aviso:/i.test(message) ? "warn" : "info", message) });
   }
   const preset = resolveAgentPreset(harness, { noEnsure });

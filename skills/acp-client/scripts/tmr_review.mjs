@@ -21,10 +21,10 @@ function searchTerms(issue, plan) {
 
 export async function skillSuggestions(findSkillPy, issue, plan, cwd) {
   const queries = searchTerms(issue, plan);
-  const lookup = async (terms, remote) => {
+  const lookup = async (terms, remote, timeout) => {
     const args = [findSkillPy, "--json", ...(remote ? ["--remote", "--limit", "8"] : []), "--", terms];
     try {
-      const { stdout } = await exec("python3", args, { cwd, timeout: 15_000 }).catch((error) => {
+      const { stdout } = await exec("python3", args, { cwd, timeout }).catch((error) => {
         if (error.code === 1 && error.stdout) return error;
         throw error;
       });
@@ -34,15 +34,20 @@ export async function skillSuggestions(findSkillPy, issue, plan, cwd) {
     }
   };
 
-  const [offline, ...results] = await Promise.all([
-    lookup([issue.title, issue.labels, ...queries].filter(Boolean).join(" "), false),
-    ...queries.map((query) => lookup(query, true)),
-  ]);
+  const offlineLookup = lookup([issue.title, issue.labels, ...queries].filter(Boolean).join(" "), false, 15_000);
+  // As buscas adicionais usam o saldo do mesmo prazo antes de abrir a revisão.
+  const deadline = performance.now() + 8_000;
+  const lookupRemote = (terms) => {
+    const remaining = Math.ceil(deadline - performance.now());
+    return remaining > 0 ? lookup(terms, true, remaining) : { warning: "Tempo de consulta excedido." };
+  };
+  const results = await Promise.all(queries.map(lookupRemote));
   if (results.some((result) => !result.warning) && results.reduce((sum, result) => sum + (result.remote?.length ?? 0), 0) < 4) {
     const fallback = [...new Set(queries.flatMap((query) => query.split(/\s+/)))]
       .filter((word) => word.length > 2 && !queries.includes(word)).slice(0, 3);
-    results.push(...await Promise.all(fallback.map((word) => lookup(word, true))));
+    results.push(...await Promise.all(fallback.map(lookupRemote)));
   }
+  const offline = await offlineLookup;
   const local = (offline.local ?? []).slice(0, 8);
   const remote = new Map();
   // Intercala resultados para representar mais de um domínio da issue.

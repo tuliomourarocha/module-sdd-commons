@@ -80,6 +80,15 @@ async function workingText(root, file) {
   }
 }
 
+async function readInBatches(files, size, read, visit) {
+  const paths = [...files];
+  for (let offset = 0; offset < paths.length; offset += size) {
+    const batch = paths.slice(offset, offset + size);
+    const values = await Promise.all(batch.map(read));
+    batch.forEach((file, index) => visit(file, values[index]));
+  }
+}
+
 async function worktree(root) {
   const [status, head] = await Promise.all([
     git(root, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]),
@@ -87,10 +96,8 @@ async function worktree(root) {
   ]);
   if (!status) return null;
   const files = new Map();
-  for (const entry of status.toString().split("\0").filter(Boolean)) {
-    const file = entry.slice(3);
-    files.set(file, await workingText(root, file));
-  }
+  const paths = status.toString().split("\0").filter(Boolean).map((entry) => entry.slice(3));
+  await readInBatches(paths, 32, (file) => workingText(root, file), (file, value) => files.set(file, value));
   return { head: head?.toString().trim(), files };
 }
 
@@ -143,11 +150,13 @@ export async function observeDiffs(cwd, emit) {
             : await git(root, ["ls-tree", "-r", "--name-only", "-z", current.head]);
           for (const file of changed?.toString().split("\0").filter(Boolean) ?? []) files.add(file);
         }
-        for (const file of files) {
-          const before = previous.files.has(file) ? previous.files.get(file) : await committedText(root, previous.head, file);
-          const after = current.files.has(file) ? current.files.get(file) : await workingText(root, file);
+        // Um lote menor limita os subprocessos de Git necessários ao consultar o HEAD anterior.
+        await readInBatches(files, 8, (file) => Promise.all([
+          previous.files.has(file) ? previous.files.get(file) : committedText(root, previous.head, file),
+          current.files.has(file) ? current.files.get(file) : workingText(root, file),
+        ]), (file, [before, after]) => {
           report(path.join(root, file), before, after, "worktree");
-        }
+        });
       }
       previous = current;
     });

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
+import { observeDiffs } from "../skills/acp-client/scripts/acp_diffs.mjs";
 import { codexRtkEnv, observeRtk, reviewCodexRtk } from "../skills/acp-client/scripts/tmr_rtk.mjs";
 import { mcpAgentEnv, observeMcp } from "../skills/acp-client/scripts/tmr_mcp.mjs";
 import { fileURLToPath } from "node:url";
@@ -114,6 +115,44 @@ test("o client correlaciona logs ACP e exibe diffs do protocolo e do worktree", 
   assert.match(patches["new file.txt"], /--- \/dev\/null\n\+\+\+ b\/new file.txt/);
   assert.match(patches["deleted.txt"], /\+\+\+ \/dev\/null[\s\S]*-remover/);
   assert.equal(events.at(-1).type, "result");
+});
+
+test("o monitor mantém a ordem e o conteúdo dos diffs quando vários arquivos entram em um commit", async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "sdd-acp-diff-batches-"));
+  const git = (...args) => {
+    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const commit = (name) => {
+    git("add", ".");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", name);
+  };
+  const paths = Array.from({ length: 36 }, (_, index) => `arquivo-${String(index).padStart(2, "0")}.txt`);
+  const write = (content) => Promise.all(paths.map((file) => writeFile(path.join(cwd, file), content)));
+  const events = [];
+  let observer;
+  try {
+    git("init", "-q");
+    await write("original\n");
+    commit("base");
+    observer = await observeDiffs(cwd, (event) => events.push(event));
+
+    await write("alterado\n");
+    await observer.scan();
+    commit("mudanças");
+    await observer.scan();
+    assert.deepEqual(events.map(({ path }) => path), paths);
+    assert.ok(events.every(({ patch }) => patch.includes("-original\n+alterado")));
+
+    await write("no commit\n");
+    commit("novo conteúdo");
+    await observer.scan();
+    assert.deepEqual(events.slice(paths.length).map(({ path }) => path), paths);
+    assert.ok(events.slice(paths.length).every(({ patch }) => patch.includes("-alterado\n+no commit")));
+  } finally {
+    await observer?.stop();
+    await rm(cwd, { recursive: true, force: true });
+  }
 });
 
 test("carrega o hook Codex ao lado da configuração do usuário e só aprova o hash exibido", async () => {
