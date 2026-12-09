@@ -36,10 +36,16 @@ export async function runDelivery({ root, cwd, issue, delivery, outputs, report,
   const current = () => git(cwd, ["branch", "--show-current"]);
   const lines = [];
   let verified;
+  let waitingForCi = false;
   const onLine = (raw) => {
     const line = redact(raw);
     if (line.startsWith("SDD_DELIVERY_BRANCH ")) {
       delivery.branch = line.slice("SDD_DELIVERY_BRANCH ".length);
+      checkpoint();
+      return;
+    }
+    if (line.startsWith("SDD_DELIVERY_STASH ")) {
+      delivery.stash = line.slice("SDD_DELIVERY_STASH ".length);
       checkpoint();
       return;
     }
@@ -49,20 +55,22 @@ export async function runDelivery({ root, cwd, issue, delivery, outputs, report,
       return;
     }
     if (!line.trim()) return;
+    if (/^⟐ hook ✓ ci-watch — (?:pending|unknown)$/.test(line)) waitingForCi = true;
     lines.push(line);
     report(/^[❌⛔⚠]/u.test(line) ? "warn" : "info", line);
   };
-  const env = { ...process.env, GH_REPO: repoSlug, GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1" };
+  const env = { ...process.env, GH_REPO: repoSlug, GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1", PYTHONDONTWRITEBYTECODE: "1" };
   const args = ["--run", "--repo", cwd, "--repo-slug", repoSlug, "--issue", String(issue.number),
     "--context-file", "-", "--delivery-from", delivery.from, "--fail-on-issue", "--fail-on-ci",
     "--commit-msg", `feat: ${issue.title.replace(/\s+/g, " ").slice(0, 100)}`];
   if (delivery.branch) args.push("--resume-branch", delivery.branch);
+  if (delivery.stash) args.push("--resume-stash", delivery.stash);
   const exitCode = await runHook(path.join(root, "hooks", "shipper.py"), args, {
     plan: outputs.planner, summary: outputs.builder, review: outputs.reviewer, files: delivery.files,
   }, { cwd, env, onLine });
   const details = lines.slice(-32).join("\n").slice(-8000);
   if (exitCode !== 0 || !verified || verified.branch !== current() || verified.commit !== git(cwd, ["rev-parse", "--verify", "HEAD"])) {
-    return { error: `Hook shipper terminou com código ${exitCode ?? "indisponível"}.\n${details}` };
+    return { error: `Hook shipper terminou com código ${exitCode ?? "indisponível"}.\n${details}`, waitingForCi };
   }
   return { verified, details };
 }

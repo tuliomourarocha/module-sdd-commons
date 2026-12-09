@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { deliveryStart, runDelivery } from "../skills/acp-client/scripts/tmr_delivery.mjs";
-import { changesRequested, fixerFor, phaseProblem, settleStage } from "../skills/acp-client/scripts/tmr_recovery.mjs";
+import { changesRequested, fixerFor, needsCodegraphExploration, phaseProblem, settleStage } from "../skills/acp-client/scripts/tmr_recovery.mjs";
 
 const hook = fileURLToPath(new URL("../hooks/shipper.py", import.meta.url));
 
@@ -50,13 +50,19 @@ test("a entrega preserva o commit após rejeição do push e confirma a branch e
   await writeFile(path.join(bin, "gh"), `#!/bin/sh
 case "$1 $2" in
   "auth status") test ! -f .planning/fail-auth ;;
-  "pr view") echo '{"number":1,"url":"https://github.com/example/project/pull/1","baseRefName":"develop"}' ;;
+  "pr view")
+    printf '{"number":1,"url":"https://github.com/example/project/pull/1","baseRefName":"develop","state":"OPEN","headRefOid":"%s"}\n' "$(git rev-parse HEAD)" ;;
   "pr checks")
     if test -f .planning/fail-ci; then
       echo '[{"name":"tests","bucket":"fail"}]'
       exit 1
     fi
+    if test -f .planning/wait-ci; then
+      echo 'no checks reported' >&2
+      exit 1
+    fi
     echo '[{"name":"tests","bucket":"pass"}]' ;;
+  "run list") printf '[{"name":"tests","status":"completed","conclusion":"success","headSha":"%s"}]\\n' '${baseline}' ;;
   "issue view") echo '{"number":1,"title":"Entregar","state":"CLOSED"}' ;;
   *) exit 2 ;;
 esac
@@ -66,7 +72,7 @@ esac
   const ship = (start, ...extra) => spawnSync("python3", [hook, "--run", "--repo", cwd, "--issue", "1",
     "--delivery-from", start, "--context-file", "-", "--fail-on-ci", ...extra], {
     cwd, encoding: "utf8", input: '{"summary":"Entrega em teste"}', timeout: 7000,
-    env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, SDD_GITHUB_PROJECT: "" },
+    env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, SDD_GITHUB_PROJECT: "", PYTHONDONTWRITEBYTECODE: "1", CI_WATCH_TIMEOUT: "0" },
   });
   const clean = ship(baseline);
   assert.equal(clean.status, 2, clean.stdout + clean.stderr);
@@ -107,6 +113,15 @@ esac
   const published = git("rev-parse", "HEAD");
 
   await rm(failCI);
+  const waitCI = path.join(planning, "wait-ci");
+  await writeFile(waitCI, "");
+  const pending = ship(baseline, "--resume-branch", branch);
+  assert.equal(pending.status, 2, pending.stdout + pending.stderr);
+  assert.match(pending.stdout, /CI check \[pending\].*nenhum check publicado/);
+  assert.doesNotMatch(pending.stdout, /GITHUB_SYNC_OK/);
+  assert.match(await readFile(path.join(planning, "HANDOFF.md"), "utf8"), /CI_REPORT:START/);
+  await rm(waitCI);
+  git("switch", "develop");
   const retry = ship(baseline, "--resume-branch", branch);
   assert.equal(retry.status, 0, retry.stdout + retry.stderr);
   const head = git("rev-parse", "HEAD");
@@ -116,6 +131,80 @@ esac
   assert.match(retry.stdout, /SDD_DELIVERY_VERIFIED/);
   assert.equal(git("ls-tree", "--name-only", "HEAD", "fix.txt", ".planning"), "fix.txt");
   assert.equal(git("rev-parse", "develop"), baseline);
+});
+
+test("cria uma branch da develop atual, reaplica o commit da issue e preserva o arquivo local conflitante", { skip: process.platform === "win32", timeout: 15000 }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "sdd-delivery-branch-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cwd = path.join(dir, "project");
+  const bin = path.join(dir, "bin");
+  await mkdir(cwd);
+  await mkdir(bin);
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git("init", "-b", "develop");
+  git("init", "--bare", path.join(dir, "origin.git"));
+  git("config", "user.name", "Tester");
+  git("config", "user.email", "tester@example.com");
+  git("remote", "add", "origin", path.join(dir, "origin.git"));
+  await writeFile(path.join(cwd, "local.txt"), "original\n");
+  git("add", "local.txt");
+  git("commit", "-m", "base");
+  const oldBase = git("rev-parse", "HEAD");
+  await writeFile(path.join(cwd, "local.txt"), "atualizado em develop\n");
+  git("commit", "-am", "atualiza develop");
+  const upstream = git("rev-parse", "HEAD");
+  git("push", "origin", "develop");
+  git("switch", "-c", "feat/legado", oldBase);
+  git("branch", "-f", "develop", oldBase);
+  await writeFile(path.join(cwd, "legado.txt"), "commit anterior à issue\n");
+  git("add", "legado.txt");
+  git("commit", "-m", "outra issue");
+  const baseline = git("rev-parse", "HEAD");
+  await writeFile(path.join(cwd, "app.txt"), "commit desta issue\n");
+  git("add", "app.txt");
+  git("commit", "-m", "esta issue");
+  const original = git("rev-parse", "HEAD");
+  await writeFile(path.join(cwd, "local.txt"), "alteração local de outro trabalho\n");
+  await writeFile(path.join(cwd, "pendente.txt"), "mudança adicional da issue\n");
+  await writeFile(path.join(bin, "gh"), `#!/bin/sh
+case "$1 $2" in
+  "auth status") exit 0 ;;
+  "pr view")
+    if test "$3" = 1; then
+      printf '{"number":1,"url":"https://github.com/example/project/pull/1","headRefOid":"%s"}\\n' "$(git rev-parse HEAD)"
+    else
+      echo '{"number":42,"url":"https://github.com/example/project/pull/42","baseRefName":"develop","state":"MERGED","headRefOid":"${original}"}'
+    fi ;;
+  "pr create") echo "https://github.com/example/project/pull/1" ;;
+  "pr checks")
+    test "$3" = 1 || exit 2
+    if test ! -f "$CI_FIXTURE"; then
+      touch "$CI_FIXTURE"
+      echo '[]'
+    else
+      echo '[{"name":"tests","bucket":"pass"}]'
+    fi ;;
+  "issue view") echo '{"number":1,"title":"Entregar","state":"CLOSED"}' ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o700 });
+  const result = spawnSync("python3", [hook, "--run", "--repo", cwd, "--issue", "1",
+    "--delivery-from", baseline, "--files", "app.txt", "pendente.txt"], {
+    cwd, encoding: "utf8", timeout: 10000,
+    env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, SDD_GITHUB_PROJECT: "",
+      PYTHONDONTWRITEBYTECODE: "1", CI_WATCH_INTERVAL: "1", CI_WATCH_TIMEOUT: "5", CI_FIXTURE: path.join(dir, "checks") },
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Arquivos fora da entrega ficaram no stash/);
+  assert.match(result.stdout, /status=unknown.*nenhum check publicado/);
+  assert.match(result.stdout, /CI check \[pass\]/);
+  assert.notEqual(git("branch", "--show-current"), "feat/legado");
+  assert.equal(git("rev-parse", "HEAD~2"), upstream);
+  assert.equal(git("rev-parse", "develop"), upstream);
+  assert.equal(git("rev-parse", "feat/legado"), original);
+  assert.equal(git("diff", "--name-only", upstream, "HEAD"), "app.txt\npendente.txt");
+  assert.equal(git("show", "stash@{0}:local.txt"), "alteração local de outro trabalho");
+  assert.equal(await readFile(path.join(cwd, "local.txt"), "utf8"), "atualizado em develop\n");
 });
 
 test("repete a fase após o agente responsável devolver a correção", async () => {
@@ -158,8 +247,19 @@ test("bloqueio do review volta ao builder; os demais não saltam de agente", () 
   assert.equal(phaseProblem(rejected, { requireVerdict: true }), rejected.output);
   assert.equal(fixerFor("reviewer", { changesRequested: true }), "builder");
   assert.equal(fixerFor("reviewer", { error: "Parecer sem veredito conclusivo." }), null);
+  assert.equal(fixerFor("shipper", { error: "CodeGraph indisponível.", codegraphBlocked: true }), null);
   assert.equal(fixerFor("planner", { error: "sem acesso" }), null);
   assert.equal(fixerFor("builder", { error: "sem acesso" }), null);
+});
+
+test("repete a consulta ausente quando a fase tem saída ou declara bloqueio no CodeGraph", () => {
+  const blocked = { stopReason: "end_turn", output: "**BLOQUEIO:** CodeGraph indisponível." };
+  assert.equal(needsCodegraphExploration(blocked), true);
+  assert.equal(needsCodegraphExploration(blocked, { requireVerdict: true }), true);
+  assert.equal(needsCodegraphExploration({ ...blocked, output: "BLOQUEIO: codegraph_codegraph_explore indisponível." }), true);
+  assert.equal(needsCodegraphExploration({ ...blocked, stopReason: "cancelled" }), false);
+  assert.equal(needsCodegraphExploration({ ...blocked, output: "CodeGraph conectado.\nBLOQUEIO: chave SSH indisponível." }), false);
+  assert.equal(needsCodegraphExploration({ ...blocked, output: "=== PARECER ===\nVEREDITO: APPROVED" }, { requireVerdict: true }), true);
 });
 
 test("correção recusada não aciona outro agente e devolve a decisão ao usuário", async () => {
@@ -207,7 +307,8 @@ test("a entrega commita só os arquivos do processo e ignora os demais pendentes
   await writeFile(path.join(bin, "gh"), `#!/bin/sh
 case "$1 $2" in
   "auth status") exit 0 ;;
-  "pr view") echo '{"number":1,"url":"https://github.com/example/project/pull/1","baseRefName":"develop"}' ;;
+  "pr view")
+    printf '{"number":1,"url":"https://github.com/example/project/pull/1","baseRefName":"develop","state":"OPEN","headRefOid":"%s"}\n' "$(git rev-parse HEAD)" ;;
   "pr checks") echo '[{"name":"tests","bucket":"pass"}]' ;;
   "issue view") echo '{"number":1,"title":"Entregar","state":"CLOSED"}' ;;
   *) exit 2 ;;
@@ -228,7 +329,7 @@ esac
     "--delivery-from", baseline, "--context-file", "-", "--fail-on-ci"], {
     cwd, encoding: "utf8", timeout: 10000,
     input: JSON.stringify({ files: ["app.txt", "[id].txt", "removido.txt", "inexistente.txt"] }),
-    env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, SDD_GITHUB_PROJECT: "" },
+    env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, SDD_GITHUB_PROJECT: "", PYTHONDONTWRITEBYTECODE: "1" },
   });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /SDD_DELIVERY_VERIFIED/);

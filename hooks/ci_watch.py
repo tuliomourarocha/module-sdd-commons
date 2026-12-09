@@ -65,9 +65,9 @@ CI_STATE_START = "<!-- CI_STATE:START -->"
 CI_STATE_END = "<!-- CI_STATE:END -->"
 
 
-def upsert_handoff_ci(repo: Path, report_md: str) -> Path:
+def upsert_handoff_ci(repo: Path, report_md: str, *, handoff_path: Path | None = None) -> Path:
     """Atualiza HANDOFF.md com seção CI Report (idempotente) ao invés de criar CI_REPORT.md."""
-    handoff_path = repo / ".planning" / "HANDOFF.md"
+    handoff_path = handoff_path or repo / ".planning" / "HANDOFF.md"
     wrapped = f"\n{CI_HANDOFF_START}\n{report_md.strip()}\n{CI_HANDOFF_END}\n"
     try:
         handoff_path.parent.mkdir(parents=True, exist_ok=True)
@@ -88,9 +88,10 @@ def upsert_handoff_ci(repo: Path, report_md: str) -> Path:
     return handoff_path
 
 
-def upsert_state_ci(repo: Path, metrics: dict[str, Any], status: Status, branch: str) -> Path:
+def upsert_state_ci(repo: Path, metrics: dict[str, Any], status: Status, branch: str,
+                    *, state_path: Path | None = None) -> Path:
     """Atualiza STATE.md com métricas CI (embed)."""
-    state_path = repo / ".planning" / "STATE.md"
+    state_path = state_path or repo / ".planning" / "STATE.md"
     status_emoji = {"pass": "✅", "fail": "🔴", "pending": "⏳", "unknown": "❓"}.get(status, "❓")
     block = f"""### 🔄 CI — {metrics.get('ts','')}
 - **Status:** {status_emoji} `{status}` — {metrics.get('details','')[:500]}
@@ -154,7 +155,7 @@ def ensure_planning_dir(repo: Path):
 
 # ── PR discovery ─────────────────────────────────────────────────────────────
 
-def get_pr_info(repo: Path, pr_number: int | None = None) -> dict[str, Any]:
+def get_pr_info(repo: Path, pr_number: int | None = None, *, exact: bool = False) -> dict[str, Any]:
     """Retorna dict com number, url, headRefOid, headRefName, state via gh."""
     if not gh_available():
         return {}
@@ -166,6 +167,8 @@ def get_pr_info(repo: Path, pr_number: int | None = None) -> dict[str, Any]:
                 return json.loads(out)
             except Exception:
                 pass
+        if exact:
+            return {}
     # Try current branch PR
     code, out, _ = run(["gh", "pr", "view", "--json", "number,url,headRefOid,headRefName,state,statusCheckRollup"], cwd=repo, timeout=20)
     if code == 0 and out.strip():
@@ -319,13 +322,16 @@ def classify_checks(checks: list[dict[str, Any]]) -> tuple[Status, str]:
         return "pass", f"pass:{pass_count} skipped:{skipped_count} pending:{pending_count} fail:{fail_count}"
     return "unknown", f"checks:{len(checks)} → pending:{pending_count} pass:{pass_count} fail:{fail_count}"
 
-def collect_failure_logs(repo: Path, branch: str, pr_number: int | None = None, max_chars: int = 8000) -> str:
+def collect_failure_logs(repo: Path, branch: str, pr_number: int | None = None, max_chars: int = 8000,
+                         *, expected_head: str = "") -> str:
     """Tenta coletar logs de falha."""
     if not gh_available():
         return "gh não encontrado — logs não disponíveis"
     logs: list[str] = []
     # 1. Try gh run list to find failed runs
     runs = fetch_runs_via_gh_run_list(repo, branch, limit=5)
+    if expected_head:
+        runs = [r for r in runs if r.get("headSha") == expected_head]
     failed = [r for r in runs if (r.get("conclusion") or "").upper() in ("FAILURE", "FAILED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE")]
     # if none flagged as failed but overall fail, take most recent
     if not failed and runs:
@@ -351,7 +357,7 @@ def collect_failure_logs(repo: Path, branch: str, pr_number: int | None = None, 
                 lines = out.splitlines()
                 logs.append("\n".join(lines[-100:])[:4000])
     # 2. Try gh pr checks verbose if no runs
-    if not logs:
+    if not logs and not expected_head:
         code, out, err = run(["gh", "pr", "checks", "--json", "name,state,link,bucket"], cwd=repo, timeout=30)
         if code == 0 and out.strip():
             try:
@@ -504,6 +510,32 @@ def generate_ci_report(
 
 # ── Main Poll Logic ──────────────────────────────────────────────────────────
 
+def delivery_checks(repo: Path, branch: str, pr: int, head: str) -> tuple[Status, str, str, dict[str, Any]]:
+    info = get_pr_info(repo, pr, exact=True)
+    if info.get("headRefOid") != head:
+        return "unknown", f"PR #{pr} ainda não confirmou o commit {head[:12]}", "", info
+    code, out, err = run(["gh", "pr", "checks", str(pr), "--json", "name,bucket"], cwd=repo)
+    try:
+        checks = json.loads(out)
+    except ValueError:
+        checks = None
+    if isinstance(checks, list) and checks:
+        buckets = {"pass": "SUCCESS", "fail": "FAILURE", "cancel": "CANCELLED", "skipping": "SKIPPED", "pending": "PENDING"}
+        status, details = classify_checks([{"state": buckets.get(c.get("bucket"), "PENDING")} for c in checks])
+        return status, details, out.strip(), info
+    rollup = info.get("statusCheckRollup")
+    if isinstance(rollup, list) and rollup:
+        status, details = classify_checks(rollup)
+        return status, details, json.dumps(rollup, ensure_ascii=False), info
+    if not isinstance(checks, list) and "no checks reported" not in err.lower():
+        return "unknown", f"gh pr checks falhou (exit {code}): {(err or out).strip()[:300]}", "", info
+    runs = [r for r in fetch_runs_via_gh_run_list(repo, branch) if r.get("headSha") == head]
+    if runs:
+        status, details = classify_checks(runs)
+        return status, details, json.dumps(runs, ensure_ascii=False), info
+    return "unknown", f"nenhum check publicado para {head[:12]}", "", info
+
+
 def poll_ci(
     repo: Path,
     branch: str,
@@ -512,6 +544,8 @@ def poll_ci(
     timeout: int,
     interval: int,
     verbose: bool,
+    *,
+    expected_head: str = "",
 ) -> tuple[Status, str, dict[str, Any], str, int, float]:
     start = time.time()
     attempts = 0
@@ -524,30 +558,18 @@ def poll_ci(
     while True:
         attempts += 1
         elapsed = time.time() - start
-        pr_info = get_pr_info(repo, pr_number)
-        last_pr_info = pr_info
-        # Try primary: statusCheckRollup
-        checks = fetch_status_checks_via_pr_view(repo, pr_number)
-        status: Status = "unknown"
-        details = ""
-        raw = ""
-        if checks:
-            status, details = classify_checks(checks)
-            raw = json.dumps(checks, indent=2, ensure_ascii=False)[:3000]
+        if expected_head and pr_number:
+            status, details, raw, pr_info = delivery_checks(repo, branch, pr_number, expected_head)
         else:
-            # fallback to gh pr checks parse
-            checks2, raw2 = fetch_status_via_gh_pr_checks(repo)
-            raw = raw2
-            if checks2:
-                status, details = classify_checks(checks2)
-            else:
-                # fallback to run list
-                runs = fetch_runs_via_gh_run_list(repo, branch, limit=5)
-                if runs:
-                    status, details = classify_checks(runs)
-                    raw = json.dumps(runs, indent=2, ensure_ascii=False)[:3000]
-                else:
-                    status, details = "unknown", "nenhum check/run encontrado"
+            pr_info = get_pr_info(repo, pr_number)
+            checks = pr_info.get("statusCheckRollup") or []
+            if not checks:
+                checks, _ = fetch_status_via_gh_pr_checks(repo)
+            if not checks:
+                checks = fetch_runs_via_gh_run_list(repo, branch)
+            status, details = classify_checks(checks)
+            raw = json.dumps(checks, ensure_ascii=False) if checks else ""
+        last_pr_info = pr_info
         last_status = status
         last_details = details
         last_raw = raw
@@ -560,7 +582,9 @@ def poll_ci(
             elapsed = time.time() - start
             failure_logs = ""
             if status == "fail":
-                failure_logs = collect_failure_logs(repo, branch, pr_number)
+                failure_logs = collect_failure_logs(repo, branch, pr_number, expected_head=expected_head)
+                if expected_head and raw:
+                    failure_logs = raw[:2000] + "\n" + failure_logs
             else:
                 failure_logs = ""
             return status, details, last_pr_info, failure_logs, attempts, elapsed

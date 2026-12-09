@@ -106,6 +106,11 @@ export async function serveTmr(argv) {
       clearTimeout(job.timer);
       try { rmSync(scratch, { recursive: true, force: true }); }
       catch (error) { append(run, { text: error.message, level: "warn" }); }
+      if (!job.outcome && run.stages.some(({ status }) => status === "running")) {
+        // O worker pode cair entre a última amostra e o encerramento da fase.
+        if (run.savings?.tokens != null) run.savings.partial = true;
+        if (checkpoint?.issue?.url === run.issue?.url && checkpoint?.savings?.tokens != null) checkpoint.savings.partial = true;
+      }
       run.status = job.cancelling ? "cancelled" : job.outcome ?? "failed";
       for (const stage of run.stages) {
         if (["running", "waiting"].includes(stage.status)) stage.status = run.status;
@@ -144,7 +149,7 @@ export async function serveTmr(argv) {
     }
     if (request.headers["x-tmr-token"] !== token) return json(403, { error: "Abra o link gerado por sdd-acp." });
     if (request.method === "GET" && route === "/api/state") {
-      return json(200, url.searchParams.get("since") === String(revision) ? { revision } : { runs, cwd, revision });
+      return json(200, url.searchParams.get("since") === String(revision) ? { revision } : { runs, cwd, revision, canResume: !!checkpoint });
     }
     if (request.method !== "POST" || request.headers.origin !== origin) return json(403, { error: "Origem inválida." });
 

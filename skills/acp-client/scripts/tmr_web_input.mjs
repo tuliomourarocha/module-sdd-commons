@@ -15,6 +15,14 @@ export function log(level, text, append = false) {
   if (text) send({ type: "log", level, text: stripVTControlCharacters(text), role: currentRole, append });
 }
 
+export function clearPrompts() {
+  for (const [id, resolve] of pending) {
+    resolve(false);
+    send({ type: "answered", id });
+  }
+  pending.clear();
+}
+
 export function connect() {
   console.log = (...args) => log("info", args.map(String).join(" "));
   console.error = (...args) => log("warn", args.map(String).join(" "));
@@ -27,11 +35,7 @@ export function connect() {
     }
     if (type === "steer" && pending.size === 0) steering?.(value);
     if (type === "stop-phase" && stopPhase) {
-      for (const [promptId, resolve] of pending) {
-        resolve(false);
-        send({ type: "answered", id: promptId });
-      }
-      pending.clear();
+      clearPrompts();
       stopPhase();
     }
   });
@@ -48,7 +52,7 @@ function prompt(kind, title, data = {}) {
 
 export const ask = (title, data) => prompt("text", title, data);
 export const confirm = (title, defaultValue, hint) => prompt("confirm", title, { defaultValue: defaultValue === "s", hint });
-export const select = (title, options, defaultIndex) => prompt("select", title, { options, defaultIndex: defaultIndex - 1 });
+export const select = (title, options, defaultIndex, hint) => prompt("select", title, { options, defaultIndex: defaultIndex - 1, hint });
 export const pickModel = (title, options, defaultIndex) => prompt("model", title, { options, defaultIndex });
 export const pickEffort = ({ label, modelValue }, options, defaultValue) =>
   prompt("effort", "Nível de raciocínio", { model: { label, id: modelValue }, options, defaultValue });

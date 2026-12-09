@@ -107,9 +107,14 @@ progress::-webkit-progress-bar { background: #303c34; }
 progress::-webkit-progress-value { background: var(--green); }
 .metric-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; padding: 12px 14px; }
 .metric { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; min-width: 0; }
-.metric:last-child { grid-column: 1 / -1; }
+.metric:last-child, .savings { grid-column: 1 / -1; }
 .metric p { color: var(--muted); font-size: .88rem; }
 .metric b { font-size: clamp(17px, 1.8vw, 25px); display: block; letter-spacing: -.055em; overflow-wrap: anywhere; }
+.savings b { color: var(--green); }
+.savings-ranking { list-style: none; margin: 10px 0 1px; padding: 0; display: grid; gap: 10px; }
+.savings-ranking li div { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: .88rem; }
+.savings-ranking .mono { color: var(--muted); white-space: nowrap; }
+.savings-unmeasured { margin-top: 10px; }
 .side-list { list-style: none; padding: 4px 15px; }
 .side-list li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; min-height: 49px; padding: 6px 0; }
 .side-list li + li { border-top: 1px solid var(--soft-line); }

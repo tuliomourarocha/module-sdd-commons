@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { fork, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -11,6 +11,7 @@ import { codexRtkEnv, observeRtk, reviewCodexRtk } from "../skills/acp-client/sc
 import { mcpAgentEnv, observeMcp } from "../skills/acp-client/scripts/tmr_mcp.mjs";
 import { fileURLToPath } from "node:url";
 import { SessionUsage, summarizeUsage } from "../skills/acp-client/scripts/tmr_usage.mjs";
+import { createToolSavings } from "../skills/acp-client/scripts/tmr_savings.mjs";
 import { applyReviewPrompts, buildReviewHtml, prepareApprovedSkills, unappliedSkills } from "../skills/acp-client/scripts/tmr_review.mjs";
 
 test("o console oferece Claude junto de OpenCode e Codex", { timeout: 5000 }, async (t) => {
@@ -22,6 +23,57 @@ test("o console oferece Claude junto de OpenCode e Codex", { timeout: 5000 }, as
   }));
   worker.send({ type: "resume", data: null });
   assert.deepEqual((await prompt).options, ["OpenCode · ACP nativo", "Codex · adaptador oficial", "Claude Code · adaptador ACP"]);
+});
+
+test("mantém o gate do shipper interativo quando os hooks e o diagnóstico falham", {
+  skip: process.platform === "win32", timeout: 10000,
+}, async (t) => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "sdd-tmr-recovery-"));
+  const adapters = path.join(cwd, "bin");
+  await mkdir(adapters);
+  const attempts = path.join(cwd, "attempts");
+  await writeFile(path.join(adapters, "opencode"), '#!/bin/sh\nprintf "ACP\\n" >> "$TMR_FIXTURE_ATTEMPTS"\nexit 4\n', { mode: 0o700 });
+  const orchestrator = fileURLToPath(new URL("../skills/acp-client/scripts/acp_orchestrate.mjs", import.meta.url));
+  const worker = fork(orchestrator, ["--no-ensure"], {
+    cwd, stdio: ["ignore", "ignore", "ignore", "ipc"],
+    env: { ...process.env, PATH: `${adapters}:/usr/bin:/bin`, RTK_DISABLED: "1", TMR_FIXTURE_ATTEMPTS: attempts },
+  });
+  t.after(async () => {
+    worker.kill();
+    await rm(cwd, { recursive: true, force: true });
+  });
+  const next = (type) => new Promise((resolve) => {
+    const listener = (message) => {
+      if (message.type !== type) return;
+      worker.off("message", listener);
+      resolve(message);
+    };
+    worker.on("message", listener);
+  });
+  const answer = async (prompt, value, type = "prompt") => {
+    const following = next(type);
+    worker.send({ type: "answer", id: prompt.id, value });
+    return following;
+  };
+  const resume = next("prompt");
+  worker.send({ type: "resume", data: {
+    issue: { number: 1, url: "https://github.com/example/project/issues/1", title: "Entregar", body: "" },
+    harness: "opencode", semanticContext: "", statuses: { planner: "completed", builder: "completed", reviewer: "completed" },
+  } });
+  const { prompt: gate } = await answer((await resume).prompt, true);
+  assert.match(gate.title, /Executar os hooks/);
+  const { prompt: blocked } = await answer(gate, true);
+  assert.match(blocked.title, /Retomar etapa.*shipper/);
+  assert.match(blocked.hint, /destino de push/);
+  await assert.rejects(readFile(attempts), { code: "ENOENT" });
+  const { prompt: guide } = await answer(blocked, blocked.options.indexOf("Conversar com o shipper sobre a falha"));
+  const { prompt: retry } = await answer(guide, "Confira a configuração da origin");
+  assert.match(retry.hint, /agente saiu/);
+  assert.equal(await readFile(attempts, "utf8"), "ACP\n");
+  const { prompt: blockedAgain } = await answer(retry, retry.options.indexOf("Reexecutar os hooks de entrega"));
+  assert.match(blockedAgain.hint, /destino de push/);
+  const end = await answer(blockedAgain, blockedAgain.options.indexOf("Pausar e retomar depois"), "finish");
+  assert.equal(end.status, "blocked");
 });
 
 test("devolve a decisão de shell no formato ACP e prioriza a aprovação única", () => {
@@ -181,21 +233,37 @@ test("habilita a substituição do MCP duplicado somente em sessões Codex que r
   assert.deepEqual(mcpAgentEnv(env, "codex", [{}]), { ...env, DISABLE_MCP_CONFIG_FILTERING: "true" });
 });
 
-test("confirma o MCP quando recebe a lista de ferramentas da sessão", { timeout: 5000 }, async (t) => {
+test("confirma a exploração do CodeGraph pela resposta MCP da chamada", { timeout: 5000 }, async (t) => {
   const statuses = [];
   const server = observeMcp({ name: "codegraph", command: process.execPath, args: ["-e", `
     require('node:readline').createInterface({input: process.stdin}).on('line', line => {
-      const {id, method} = JSON.parse(line);
-      if (id != null) console.log(JSON.stringify({jsonrpc: '2.0', id, result:
-        method === 'tools/list' ? {tools: [{name: 'codegraph_explore'}]} : {}}));
+      const {id, method, params} = JSON.parse(line);
+      if (id == null) return;
+      const query = params?.arguments?.query;
+      const response = {jsonrpc: '2.0', id, result: {}};
+      if (method === 'tools/list') response.result.tools = [{name: 'codegraph_explore'}];
+      if (method === 'tools/call') {
+        const text = {
+          no_index: 'No CodeGraph project is loaded for this session.',
+          wrong_path: "The project at /test isn't indexed with codegraph (no .codegraph/ directory found).",
+          blank: '  ',
+        }[query] ?? 'No relevant code found for this query.';
+        response.result = {content: [{type: 'text', text}]};
+        if (query === 'mcp_error') response.result.isError = true;
+      }
+      if (query === 'rpc_error') {
+        delete response.result;
+        response.error = {code: -32602, message: 'argumento inválido'};
+      }
+      console.log(JSON.stringify(response));
     });
   `], env: [] }, (status) => statuses.push(status));
   t.after(() => server.close());
   const child = spawn(server.server.command, server.server.args, { stdio: ["pipe", "pipe", "inherit"] });
   t.after(() => child.kill());
   const responses = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  const request = async (id, method) => {
-    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method })}\n`);
+  const request = async (id, method, params) => {
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     const response = JSON.parse((await responses.next()).value);
     server.update();
     assert.equal(response.id, id);
@@ -205,6 +273,19 @@ test("confirma o MCP quando recebe a lista de ferramentas da sessão", { timeout
   assert.deepEqual(statuses, ["connecting"]);
   const reply = await request("tools", "tools/list");
   assert.equal(reply.result.tools[0].name, "codegraph_explore");
+  assert.deepEqual(statuses, ["connecting", "connected"]);
+  assert.equal(server.hasExploration(), false);
+  const explore = (query, name = "codegraph_explore") => request(query, "tools/call", { name, arguments: { query } });
+  await explore("different_tool", "codegraph_status");
+  assert.equal(server.hasExploration(), false);
+  for (const query of ["rpc_error", "mcp_error", "no_index", "wrong_path", "blank"]) {
+    await explore(query);
+    assert.equal(server.hasExploration(), false, query);
+  }
+  await explore("no_matches");
+  assert.equal(server.hasExploration(), true);
+  await explore("rpc_error");
+  assert.equal(server.hasExploration(), true);
   assert.deepEqual(statuses, ["connecting", "connected"]);
   child.stdin.end();
 });
@@ -428,6 +509,57 @@ test("registra cada consulta do RTK e preserva a resposta do hook nativo", { ski
     { status: "falhou", command: "false" },
     { status: "sem reescrita", command: "printf ok" },
   ]);
+});
+
+test("isola a economia do RTK e soma o ranking após retomar sem contar novamente o histórico", { skip: process.platform === "win32" }, async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "sdd-test-savings-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(path.join(dir, "rtk"), '#!/bin/sh\ncat "$RTK_DB_PATH.json"\n', { mode: 0o700 });
+  const sqlite = spawnSync("sqlite3", ["-json", ":memory:", "SELECT 1"], { encoding: "utf8" }).status === 0;
+
+  async function session(name, saved, total, entries) {
+    const scratch = path.join(dir, name);
+    await mkdir(scratch);
+    const previousPath = process.env.PATH;
+    let savings;
+    try {
+      process.env.PATH = [dir, previousPath].join(path.delimiter);
+      savings = createToolSavings({ enabled: true, cwd: dir, scratch, saved });
+    } finally {
+      process.env.PATH = previousPath;
+    }
+    const db = savings.env.RTK_DB_PATH;
+    if (sqlite) {
+      const schema = "PRAGMA journal_mode=WAL; CREATE TABLE commands (rtk_cmd TEXT, saved_tokens INTEGER);";
+      const fixture = spawnSync("sqlite3", [db, schema + entries], { encoding: "utf8" });
+      assert.equal(fixture.status, 0, fixture.stderr);
+    } else {
+      await writeFile(db, "");
+    }
+    await writeFile(`${db}.json`, JSON.stringify({ summary: { total_saved: total } }));
+    return savings;
+  }
+
+  const first = await session("first", undefined, 80, "INSERT INTO commands VALUES ('rtk git diff private-path', 60), ('rtk ast-grep', 20);");
+  const other = await session("other", undefined, 0, "");
+  first.observe("CodeGraph");
+  await Promise.all([first.refresh(), other.refresh()]);
+  assert.equal(first.summary().tokens, 80);
+  assert.equal(other.summary().tokens, 0);
+  assert.notEqual(first.env.RTK_DB_PATH, other.env.RTK_DB_PATH);
+
+  const restored = await session("restored", first.summary(), 100,
+    "INSERT INTO commands VALUES ('rtk ast-grep', 95), ('rtk git log private-path', 5);");
+  await restored.finishPhase();
+  assert.deepEqual(restored.summary(), {
+    tokens: 180,
+    tools: sqlite ? [{ tool: "ast-grep via RTK", tokens: 115 }, { tool: "Git via RTK", tokens: 65 }] : [{ tool: "RTK sem detalhamento", tokens: 180 }],
+    unmeasured: ["CodeGraph"], partial: false, unavailable: false,
+  });
+  await writeFile(`${restored.env.RTK_DB_PATH}.json`, "{}\n");
+  await restored.refresh();
+  assert.equal(restored.summary().tokens, 180);
+  assert.equal(restored.summary().partial, true);
 });
 
 test("só aceita a skill aprovada como aplicada quando há declaração com evidência", () => {

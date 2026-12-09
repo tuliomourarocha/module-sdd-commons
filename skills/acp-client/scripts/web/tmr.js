@@ -20,6 +20,7 @@ if (/^[a-f0-9]{64}$/.test(fragment)) {
 }
 const token = sessionStorage.getItem("tmr-token") ?? "";
 let runs = [];
+let canResume = false;
 let revision = -1;
 let selectedId;
 let view = "overview";
@@ -127,6 +128,22 @@ function sideItem(icon, title, detail, status, caption) {
     element("div", {}, element("strong", {}, title), element("small", {}, detail ?? "")), pill(status, caption));
 }
 
+function renderSavings(run) {
+  const { tokens, tools = [], unmeasured = [], partial, unavailable } = run.savings ?? {};
+  const observed = unmeasured.filter((tool) => !tools.some((row) => row.tool === `${tool} via RTK`));
+  const detail = tokens != null ? `Estimativa do RTK${partial ? " · total parcial" : ""}` :
+    unavailable || run.status !== "running" ? "Sem dados de economia" : "Aguardando dados de economia";
+  const ranking = tools.length ? element("ol", { class: "savings-ranking", "aria-label": "Ranking de economia por ferramenta" },
+    ...tools.map(({ tool, tokens: count }) => element("li", {},
+      element("div", {}, element("span", {}, tool), element("span", { class: "mono" }, `${number.format(count)} tokens`)),
+      element("progress", { value: count, max: tokens, "aria-label": `Participação na economia total de ${tool}` })))) : null;
+  return element("section", { class: "metric savings", "aria-label": "Economia de tokens" },
+    element("p", {}, "Tokens economizados"),
+    element("b", {}, tokens == null ? "—" : number.format(tokens)),
+    element("span", { class: "mono muted" }, detail), ranking,
+    observed.length ? element("p", { class: "savings-unmeasured" }, `Uso sem estimativa · ${observed.join(", ")}`) : null);
+}
+
 function renderDetails(run = {}) {
   const issue = run.issue;
   const stages = run.stages ?? [];
@@ -164,6 +181,7 @@ function renderDetails(run = {}) {
   $("metrics").replaceChildren(
     metric("♯ Tokens na execução", number.format(run.tokens ?? 0), context),
     metric("◎ Custo acumulado", run.cost == null ? "—" : `US$ ${usd.format(run.cost)}`, costDetail, "accent"),
+    renderSavings(run),
     metric("⌘ MCP", mcp?.name ?? "—", mcp
       ? [mcpLabels[mcp.status], mcp.role].filter(Boolean).join(" · ") : "Aguardando configuração"));
   $("agent-count").textContent = stages.length;
@@ -192,7 +210,7 @@ function render() {
   const running = active();
   const pending = running?.prompts?.[0];
   $("start").disabled = !online || running?.status === "cancelling";
-  $("start").textContent = pending ? "Responder à etapa" : running ? "Ver execução ativa" : "＋ Nova execução";
+  $("start").textContent = pending ? "Responder à etapa" : running ? "Ver execução ativa" : canResume ? "Retomar execução" : "＋ Nova execução";
   $("steer").hidden = !online || !running?.steering || !!pending || running.id !== run?.id;
   if (pending?.id !== stepId) {
     if (prompt.open && prompt.dataset.kind === "workflow") prompt.close();
@@ -537,6 +555,7 @@ async function poll() {
       if (state.runs) {
         revision = state.revision;
         runs = state.runs;
+        canResume = state.canResume;
         if (runs.length) {
           $("workspace").textContent = "Ambiente local";
           if (!runs.some(({ id }) => id === selectedId)) selectedId = runs[0].id;

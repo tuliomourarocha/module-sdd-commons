@@ -15,6 +15,11 @@ Acionamento:
     e também direto via CLI: `python3 hooks/shipper.py --run --repo .`
   - Em Claude: `.claude/settings.json` → hooks.PostToolUse / Stop (opcional)
 
+No console ACP (`--delivery-from`), a branch nasce da base remota atualizada e
+recebe apenas os commits do ciclo. Conflitos com arquivos locais fora do escopo
+podem ser preservados no stash. O CI Watch confirma os checks do commit publicado
+antes que o hook feche a issue.
+
 O que faz (determinístico, sem LLM):
   - Git: SEMPRE baixa a develop (`git fetch origin <pr_base>`, default `develop`, via
     `--pr-base`/`SDD_PR_BASE`), atualiza a develop local (ff-only) e cria branch de
@@ -106,6 +111,7 @@ def get_git_branch(repo: Path) -> str:
     return out.strip() if code == 0 else "main"
 
 DELIVERY_PATHS = [".", ":(exclude).planning/**", ":(exclude).opencode/hooks/hook-audit.jsonl"]
+UNMERGED = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 
 
 # ── Escopo do processo — só os arquivos que a squad alterou entram na entrega ──
@@ -185,12 +191,14 @@ def git_remote_default_branch(repo: Path) -> str:
         return out.strip().rsplit("/", 1)[-1]
     return "main"
 
-def determine_pr_base(repo: Path, requested: str) -> tuple[str, str]:
+def determine_pr_base(repo: Path, requested: str, required: bool = False) -> tuple[str, str]:
     """Base de PR/branch: `develop` via ls-remote (fonte de verdade da origin). Sem inventar."""
     base = (requested or "").strip() or "develop"
     code, out, _ = run(["git", "ls-remote", "--heads", "origin", base], cwd=repo, timeout=30)
     if code == 0 and out.strip():
         return base, ""
+    if required:
+        return "", f"não foi possível confirmar a branch `{base}` em origin"
     fallback = git_remote_default_branch(repo)
     note = f"origin não tem '{base}' — usando '{fallback}' (default detectado)"
     return fallback, note
@@ -227,6 +235,102 @@ def _work_branch_name(commit_msg: str) -> str:
     prefix = "fix" if commit_msg.strip().lower().startswith("fix") else "chore" if commit_msg.strip().lower().startswith("chore") else "feat"
     return f"{prefix}/{branch_slug(commit_msg)}-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S')}"
 
+
+def git_checked(repo: Path, *args: str) -> str:
+    code, out, err = run(["git", *args], cwd=repo, timeout=90)
+    if code != 0:
+        raise RuntimeError(f"git {args[0]} falhou: {(err or out).strip()}")
+    return out.strip()
+
+
+def git_operation_pending(repo: Path) -> bool:
+    markers = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer")
+    return any((repo / git_checked(repo, "rev-parse", "--git-path", marker)).exists() for marker in markers)
+
+
+def save_delivery_stash(repo: Path, branch: str) -> str:
+    git_checked(repo, "stash", "push", "--include-untracked", "-m", f"sdd-acp: {branch}")
+    stash = git_checked(repo, "rev-parse", "--verify", "refs/stash")
+    print(f"SDD_DELIVERY_STASH {stash}", flush=True)
+    print(f"ℹ️ Alterações pendentes preservadas no stash {stash[:12]}.")
+    return stash
+
+
+def restore_delivery_stash(repo: Path, stash: str, scope: list[str] | None) -> None:
+    code, out, err = run(["git", "stash", "apply", "--index", stash], cwd=repo, timeout=90)
+    if code != 0 and not changed_files(repo):
+        # O patch do índice pode divergir da base. A aplicação em três vias
+        # preserva o conteúdo; o stash guarda o índice original para recuperação.
+        code, out, err = run(["git", "stash", "apply", stash], cwd=repo, timeout=90)
+        if code == 0:
+            print(f"⚠️ Alterações reaplicadas. O índice original foi preservado no stash {stash[:12]}.")
+    elif code == 0:
+        # Só remova o stash quando ainda for o primeiro da pilha e o índice
+        # tiver sido restaurado. Uma operação paralela pode ter adicionado outro.
+        if run(["git", "rev-parse", "--verify", "refs/stash"], cwd=repo)[1].strip() == stash:
+            drop_code, _, drop_error = run(["git", "stash", "drop", "stash@{0}"], cwd=repo)
+            if drop_code:
+                print(f"⚠️ O stash restaurado foi mantido: {drop_error.strip()}")
+    if code != 0:
+        unmerged = {name for status, name in changed_files(repo) if status in UNMERGED}
+        outside = sorted(unmerged.difference(scope or [])) if scope is not None else []
+        if outside:
+            git_checked(repo, "restore", "--source=HEAD", "--staged", "--worktree", "--", *scope_specs(outside))
+            print(f"⚠️ Arquivos fora da entrega ficaram no stash {stash[:12]} por conflito com a base: {', '.join(outside)}")
+        # A tentativa modificou o worktree. Nunca reaplique o stash inteiro
+        # automaticamente por cima de conflitos ou de uma restauração parcial.
+        print("SDD_DELIVERY_STASH ", flush=True)
+        if unmerged.difference(outside) or not outside or "could not restore untracked files" in (out + err).lower():
+            raise RuntimeError(f"Confira a restauração do stash {stash[:12]} antes de retomar:\n{(err or out).strip()}")
+    else:
+        print("SDD_DELIVERY_STASH ", flush=True)
+
+
+def prepare_delivery_branch(repo: Path, base: str, commit_msg: str, start: str, resume: str,
+                            stash: str, scope: list[str] | None) -> dict[str, Any]:
+    if git_operation_pending(repo):
+        raise RuntimeError("Há uma operação Git em andamento. Resolva-a antes de retomar a entrega.")
+    if any(status in UNMERGED for status, _ in changed_files(repo)):
+        raise RuntimeError("Há arquivos Git em conflito. Resolva-os antes de retomar a entrega.")
+
+    origin = f"refs/remotes/origin/{base}"
+    git_checked(repo, "fetch", "origin", f"+refs/heads/{base}:{origin}")
+    current = get_git_branch(repo)
+    name = resume or _work_branch_name(commit_msg)
+    if name in (base, "develop", "main", "master", "HEAD") or name.startswith("-"):
+        raise RuntimeError(f"branch de entrega inválida: {name}")
+    if resume:
+        commits = []
+        switch = ["switch", "--no-overwrite-ignore", "--no-guess", name] if current != name else []
+    else:
+        # Exclua a história anterior ao ciclo e os commits que já chegaram à base.
+        commits = git_checked(repo, "rev-list", "--reverse", "--topo-order", "HEAD", "--not", start, origin).splitlines()
+        if commits and git_checked(repo, "rev-list", "--merges", "HEAD", "--not", start, origin):
+            raise RuntimeError("O ciclo contém um merge commit exclusivo. Incorpore as alterações da entrega em commits lineares para retomar.")
+        switch = ["switch", "--no-overwrite-ignore", "--no-track", "-c", name, origin]
+    pending = changed_files(repo)
+    if commits and pending and not stash:
+        stash = save_delivery_stash(repo, name)
+    if switch:
+        try:
+            git_checked(repo, *switch)
+        except RuntimeError:
+            if stash or not pending:
+                raise
+            stash = save_delivery_stash(repo, name)
+            git_checked(repo, *switch)
+        print(f"SDD_DELIVERY_BRANCH {name}", flush=True)
+    if commits:
+        git_checked(repo, "cherry-pick", *commits)
+    if stash:
+        restore_delivery_stash(repo, stash, scope)
+
+    updated, note = update_local_base(repo, base)
+    notes = [f"branch `{name}` retomada" if resume else f"branch `{name}` criada de `origin/{base}`"]
+    if note:
+        notes.append(f"`{base}` local: {note}")
+    return {"base": base, "branch": name, "created": not resume, "updated_base": updated, "notes": notes}
+
 def _ahead_behind(repo: Path, left: str, right: str) -> tuple[int, int]:
     """(commits só em `left`, commits só em `right`) via rev-list --left-right --count; (-1, -1) se falhar."""
     code, out, _ = run(["git", "rev-list", "--left-right", "--count", f"{left}...{right}"], cwd=repo)
@@ -235,7 +339,8 @@ def _ahead_behind(repo: Path, left: str, right: str) -> tuple[int, int]:
         return int(parts[0]), int(parts[1])
     return -1, -1
 
-def prepare_feature_branch(repo: Path, base: str, commit_msg: str, dry_run: bool, delivery_from: str = "", resume_branch: str = "", scope: list[str] | None = None) -> dict[str, Any]:
+def prepare_feature_branch(repo: Path, base: str, commit_msg: str, dry_run: bool,
+                           scope: list[str] | None = None) -> dict[str, Any]:
     """SEMPRE: baixa a `<base>` (develop), atualiza-a e cria branch de trabalho A PARTIR
     DELA antes de commitar e fazer push — nunca push direto na `<base>`/main.
 
@@ -254,7 +359,6 @@ def prepare_feature_branch(repo: Path, base: str, commit_msg: str, dry_run: bool
     """
     res: dict[str, Any] = {"base": base, "branch": get_git_branch(repo), "created": False, "updated_base": False, "blocked_base": False, "notes": []}
     cur = res["branch"]
-    delivery = bool(delivery_from)
     if dry_run:
         res["notes"].append(f"dry-run: `{base}` não baixada/atualizada e branch de trabalho a partir dela não criada")
         return res
@@ -263,46 +367,26 @@ def prepare_feature_branch(repo: Path, base: str, commit_msg: str, dry_run: bool
     fetch_note = git_fetch_base(repo, base)
     if fetch_note:
         res["notes"].append(fetch_note)
-        if delivery:
-            res["blocked_base"] = True
-            return res
     origin_tip = f"refs/remotes/origin/{base}"
     code_o, _, _ = run(["git", "rev-parse", "--verify", origin_tip], cwd=repo)
     if code_o != 0:
-        res["blocked_base"] = delivery or cur in (base, "develop", "main", "master", "HEAD")
+        res["blocked_base"] = cur in (base, "develop", "main", "master", "HEAD")
         res["notes"].append(f"sem `origin/{base}` — branch a partir da `{base}` atualizada não criada; permanecendo em `{cur}`")
         return res
 
-    if delivery and resume_branch and cur != resume_branch:
-        res["blocked_base"] = True
-        res["notes"].append(f"retome a branch `{resume_branch}` para preservar os commits desta entrega")
-        return res
-    if delivery and cur == resume_branch and cur not in (base, "develop", "main", "master", "HEAD"):
-        res["notes"].append(f"branch `{cur}` retomada com os commits desta entrega")
-        return res
-
-    info = get_git_status(repo, delivery, scope)
-    start_point = origin_tip
-    if delivery and info["has_changes"]:
-        code, own_commits, _ = run(["git", "rev-list", "-1", "HEAD", "--not", delivery_from, origin_tip], cwd=repo)
-        if code != 0 or (own_commits and run(["git", "merge-base", "--is-ancestor", origin_tip, "HEAD"], cwd=repo)[0] != 0):
-            res["blocked_base"] = True
-            res["notes"].append(f"incorpore `origin/{base}` aos commits do ciclo antes de enviar")
-            return res
-        if own_commits:
-            start_point = "HEAD"
+    info = get_git_status(repo, scope=scope)
     name = _work_branch_name(commit_msg)
 
     def _switch_fail_note(out: str, err: str) -> None:
         res["notes"].append(f"falha ao criar branch `{name}` a partir de `origin/{base}`: {(out+err).strip()[:200]} — permanecendo em `{cur}`")
         res["branch"] = get_git_branch(repo)
-        res["blocked_base"] = delivery or res["branch"] in (base, "develop", "main", "master", "HEAD")
+        res["blocked_base"] = res["branch"] in (base, "develop", "main", "master", "HEAD")
 
     if cur in (base, "develop", "main", "master"):
         ahead, behind = _ahead_behind(repo, "HEAD", origin_tip)
         if info["has_changes"]:
             # 3. branch nova a partir da develop atualizada, carregando as alterações
-            code, out, err = run(["git", "switch", "-c", name, start_point], cwd=repo)
+            code, out, err = run(["git", "switch", "-c", name, origin_tip], cwd=repo)
             if code == 0:
                 res["branch"] = name; res["created"] = True
                 res["notes"].append(f"branch `{name}` criada a partir da `{base}` ATUALIZADA (`origin/{base}` baixado da origin) — alterações pendentes carregadas")
@@ -348,12 +432,11 @@ def prepare_feature_branch(repo: Path, base: str, commit_msg: str, dry_run: bool
     if note_u:
         res["notes"].append(f"develop `{base}` local: {note_u}")
     if info["has_changes"]:
-        code, out, err = run(["git", "switch", "-c", name, start_point], cwd=repo)
+        code, out, err = run(["git", "switch", "-c", name, origin_tip], cwd=repo)
         if code == 0:
             res["branch"] = name; res["created"] = True
             res["notes"].append(f"branch `{name}` criada a partir da `{base}` ATUALIZADA — alterações pendentes carregadas")
-            if start_point != "HEAD":
-                res["notes"].append(f"commits anteriores de `{cur}` permanecem na branch anterior (branch nova por ciclo)")
+            res["notes"].append(f"commits anteriores de `{cur}` permanecem na branch anterior (branch nova por ciclo)")
         else:
             _switch_fail_note(out, err)
     else:
@@ -550,7 +633,12 @@ def generate_state(repo: Path, git_info: dict[str, Any], context: dict[str, Any]
     lines.append("")
     lines.append("## Next")
     lines.append("")
-    lines.append("- Done — aguardar o CI do PR (`hooks/ci_watch.py`)")
+    if gate == "blocked":
+        lines.append("- Resolva o bloqueio da entrega e retome o shipper.")
+    elif args.delivery_from:
+        lines.append("- Entrega concluída com CI verde.")
+    else:
+        lines.append("- Aguardar o CI do PR (`hooks/ci_watch.py`).")
     lines.append("")
     lines.append("---")
     lines.append(f"_Atualizado por `hooks/shipper.py` em {now}_")
@@ -634,20 +722,24 @@ def verify_push(repo: Path, branch: str, head: str) -> None:
     if code != 0 or remote.strip() != f"{head}\t{ref}":
         raise RuntimeError(f"origin não confirmou {head} em {ref}: {err}".strip())
 
-def do_gh_pr(repo: Path, title: str, body_file: Path, branch: str, base: str, dry_run: bool) -> tuple[bool, str, str | None]:
+def do_gh_pr(repo: Path, title: str, body_file: Path, branch: str, base: str, dry_run: bool,
+             *, head: str = "") -> tuple[bool, str, str | None]:
     """PR de `<branch>` para `<base>` (develop) — explícito em --base/--head, nunca depende do default."""
     if dry_run:
         return True, f"dry-run: PR não criado (base `{base}` ← `{branch}`)", None
     if not gh_available():
         return False, "gh CLI não encontrado", None
     # PR já existe para a branch? Se a base divergir (ex.: PR aberto p/ main), corrige para <base>
-    code, out, _ = run(["gh", "pr", "view", branch, "--json", "number,url,baseRefName"], cwd=repo)
+    fields = "number,url,baseRefName,state,headRefOid"
+    code, out, _ = run(["gh", "pr", "view", branch, "--json", fields], cwd=repo)
     if code == 0 and out.strip().startswith("{"):
         try:
             existing = json.loads(out)
         except Exception:
             existing = {}
-        if existing.get("url"):
+        if head and existing.get("state") == "MERGED" and existing.get("headRefOid") == head and existing.get("baseRefName") == base:
+            return True, f"PR da entrega já integrado: {existing['url']}", existing["url"]
+        if existing.get("url") and (not head or existing.get("state") == "OPEN"):
             if existing.get("baseRefName") and existing["baseRefName"] != base:
                 code_e, out_e, err_e = run(["gh", "pr", "edit", str(existing["number"]), "--base", base], cwd=repo)
                 note = f"PR existente {existing['url']} — base ajustada `{existing['baseRefName']}` → `{base}`" if code_e == 0 \
@@ -659,8 +751,9 @@ def do_gh_pr(repo: Path, title: str, body_file: Path, branch: str, base: str, dr
         url = out2.strip()
         return True, url, url
     # se falhou por already exists, tente view
-    if "already exists" in (out2+err2).lower() or "already" in (out2+err2).lower():
-        code3, out3, _ = run(["gh", "pr", "view", branch, "--json", "url", "--jq", ".url"], cwd=repo)
+    if "already" in (out2+err2).lower():
+        code3, out3, _ = run(["gh", "pr", "list", "--head", branch, "--base", base, "--state", "open",
+                              "--json", "url", "--jq", ".[0].url // empty"], cwd=repo)
         if code3 == 0 and out3.strip():
             return True, f"PR já existe: {out3.strip()}", out3.strip()
         return False, f"gh pr create falhou (already exists mas view falhou): {out2} {err2}", None
@@ -688,27 +781,24 @@ def do_ci_check(repo: Path, dry_run: bool) -> tuple[bool | None, str]:
     return None, f"CI check não disponível: {out[:500]}"
 
 
-def check_delivery_ci(repo: Path, pr_url: str) -> tuple[bool | None, str]:
-    """Consulta o PR publicado, usando os estados estruturados do gh."""
-    command = ["gh", "pr", "checks", pr_url]
-    code, out, err = run([*command, "--json", "name,bucket"], cwd=repo, timeout=30)
-    try:
-        checks = json.loads(out)
-    except ValueError:
-        checks = None
-    if not isinstance(checks, list):
-        if "no checks reported" in err.lower():
-            return None, "o PR ainda não tem checks reportados"
-        return False, f"consulta ao CI falhou (exit {code}): {err or out}"
-    if not checks:
-        return None, "o PR ainda não tem checks reportados"
-    if any(check.get("bucket") in ("fail", "cancel") for check in checks):
-        return False, out
-    if any(check.get("bucket") == "pending" for check in checks):
-        timeout = int(os.environ.get("CI_WATCH_TIMEOUT", "600"))
-        code, out, err = run([*command, "--watch", "--fail-fast"], cwd=repo, timeout=timeout)
-        return code == 0, out or err
-    return all(check.get("bucket") in ("pass", "skipping") for check in checks), out
+def check_delivery_ci(repo: Path, pr_url: str, branch: str, head: str):
+    from ci_watch import generate_ci_report, load_retry_count, poll_ci
+
+    pr = re.search(r"/pull/([0-9]+)$", pr_url)
+    if not pr:
+        raise RuntimeError(f"não foi possível identificar o PR em {pr_url}")
+    print(f"🔍 CI watch — PR #{pr[1]} · {head}", flush=True)
+    status, details, info, logs, attempts, elapsed = poll_ci(
+        repo, branch, int(pr[1]), True,
+        max(0, int(os.environ.get("CI_WATCH_TIMEOUT", "600"))),
+        max(1, int(os.environ.get("CI_WATCH_INTERVAL", "30"))), True, expected_head=head,
+    )
+    report, metrics = generate_ci_report(repo, branch, info, status, details, attempts, elapsed, logs,
+                                         load_retry_count(repo), int(os.environ.get("CI_WATCH_MAX_RETRIES", "2")))
+    if logs:
+        print(logs[-4000:])
+    print(f"⟐ hook ✓ ci-watch — {status}", flush=True)
+    return status, details, report, metrics
 
 # ── GitHub Issues — sync real via gh CLI (determinístico, sem LLM) ────────────
 GITHUB_HANDOFF_START = "<!-- GITHUB_REPORT:START -->"
@@ -1039,6 +1129,7 @@ def main():
     parser.add_argument("--fail-on-issue", action="store_true", help="Exit 2 se sync de issue falhar (por padrão falha é visível mas não bloqueante)")
     parser.add_argument("--delivery-from", default="", help="Exige commit posterior ao HEAD informado e confirma o SHA publicado em origin")
     parser.add_argument("--resume-branch", default="", help="Retoma a branch de trabalho da entrega anterior")
+    parser.add_argument("--resume-stash", default="", help="Retoma a restauração das alterações pendentes da entrega anterior")
     parser.add_argument("--files", nargs="*", action="extend", default=None, help="Arquivos do processo: só eles são commitados; os demais pendentes ficam intocados (também via `files` no context)")
     parser.add_argument("--snapshot", action="store_true", help="Imprime a impressão digital dos arquivos pendentes (JSON) e sai")
     args = parser.parse_args()
@@ -1059,6 +1150,8 @@ def main():
     if delivery and (args.dry_run or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", args.delivery_from)
                      or run(["git", "cat-file", "-e", f"{args.delivery_from}^{{commit}}"], cwd=repo)[0] != 0):
         parser.error("--delivery-from exige o SHA de um commit local e é incompatível com --dry-run")
+    if args.resume_stash and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", args.resume_stash):
+        parser.error("--resume-stash exige o SHA de um stash local")
     context = load_context(args.context_file) if args.context_file else {}
     files = args.files if args.files is not None else context.get("files")
     scope = normalize_scope(repo, files) if isinstance(files, list) else None
@@ -1067,7 +1160,7 @@ def main():
         if outside:
             print(f"ℹ️ Fora do processo, não serão commitados ({len(outside)}): {', '.join(outside[:20])}{' …' if len(outside) > 20 else ''}")
     git_info = get_git_status(repo, delivery, scope)
-    if delivery and not git_info["has_changes"]:
+    if delivery and not git_info["has_changes"] and not (args.resume_branch or args.resume_stash):
         code, new_commits, err = run(["git", "rev-list", "-1", "HEAD", "--not", args.delivery_from, "--", *DELIVERY_PATHS], cwd=repo)
         if code != 0 or not new_commits.strip():
             print(f"❌ Git commit: nenhum arquivo ou commit da entrega desde o início do ciclo {err}".strip())
@@ -1095,10 +1188,20 @@ def main():
     state_path = Path(args.state_out) if args.state_out else repo / ".planning" / "STATE.md"
 
     # 0. Base do PR (develop) + branch de trabalho criada a partir de origin/<base> ATUALIZADA
-    pr_base, pr_base_note = determine_pr_base(repo, args.pr_base)
+    pr_base, pr_base_note = determine_pr_base(repo, args.pr_base, required=delivery)
     if pr_base_note:
         print(f"⚠️ PR base: {pr_base_note}")
-    branch_prep = prepare_feature_branch(repo, pr_base, commit_msg, args.dry_run, args.delivery_from, args.resume_branch, scope)
+    if not pr_base:
+        sys.exit(2)
+    try:
+        if delivery:
+            branch_prep = prepare_delivery_branch(repo, pr_base, commit_msg, args.delivery_from,
+                                                  args.resume_branch, args.resume_stash, scope)
+        else:
+            branch_prep = prepare_feature_branch(repo, pr_base, commit_msg, args.dry_run, scope=scope)
+    except RuntimeError as error:
+        print(f"❌ Branch: {error}")
+        sys.exit(2)
     for note in branch_prep["notes"]:
         print(f"ℹ️ Branch: {note}")
     if branch_prep["created"]:
@@ -1113,9 +1216,6 @@ def main():
         print(f"⛔ Push/PR bloqueados na branch `{branch}` (base `{pr_base}`) — confira o diagnóstico acima")
         if delivery:
             sys.exit(2)
-    if delivery:
-        print(f"SDD_DELIVERY_BRANCH {branch}", flush=True)
-
     # 1. Git commit
     commit_ok, commit_msg_out = do_git_commit(repo, commit_msg, args.dry_run, delivery, scope)
     print(f"{'✅' if commit_ok else '❌'} Git commit: {commit_msg_out}")
@@ -1163,22 +1263,31 @@ def main():
         print(f"⛔ PR: {pr_out}")
     else:
         pr_title = args.pr_title.strip() or commit_msg.split("\n")[0][:80]
-        pr_ok, pr_out, pr_url = do_gh_pr(repo, pr_title, handoff_path, git_info.get("branch", pr_base), pr_base, args.dry_run)
+        pr_ok, pr_out, pr_url = do_gh_pr(repo, pr_title, handoff_path, git_info.get("branch", pr_base), pr_base,
+                                         args.dry_run, head=head if delivery else "")
         print(f"{'✅' if pr_ok else '⚠️'} PR ({pr_base} ← {git_info.get('branch', pr_base)}): {pr_out}")
     if pr_url:
         state_pr_url = pr_url
 
+    ci_report = None
     if delivery and pr_url:
-        ci_pass, ci_out = check_delivery_ci(repo, pr_url)
+        try:
+            ci_label, ci_out, ci_report, ci_metrics = check_delivery_ci(repo, pr_url, branch, head)
+            if ci_label == "pass":
+                verify_push(repo, branch, head)
+        except (OSError, RuntimeError, ValueError) as error:
+            ci_label, ci_out = "unknown", str(error)
+            ci_report = None
+        ci_pass = ci_label == "pass"
     else:
         ci_pass, ci_out = (None, "aguardando PR") if delivery else do_ci_check(repo, args.dry_run)
-    ci_label = "pass" if ci_pass else "fail" if ci_pass is False else "unknown"
+        ci_label = "pass" if ci_pass else "fail" if ci_pass is False else "unknown"
     print(f"CI check [{ci_label}]: {ci_out[:600]}")
 
     # 5. Issue GitHub — sync real ANTES do STATE (status precisa aparecer em STATE/HANDOFF/HOOKS.log)
     github = (do_github_sync(repo, pr_url, args.dry_run, args, context=context, git_info=git_info)
-              if (pr_ok and pr_url and (not delivery or ci_pass is not False)) or args.dry_run
-              else {"status": "skipped", "message": "Git, PR e checks disponíveis devem ser concluídos antes de fechar a issue"})
+              if (pr_ok and pr_url and (not delivery or ci_pass is True)) or args.dry_run
+              else {"status": "skipped", "message": "Git, PR e CI verde são necessários para fechar a issue"})
     gh_status = github.get("status", "skipped")
     if gh_status == "ok":
         print(f"✅ Issue GitHub: GITHUB_SYNC_OK — {github['message']}")
@@ -1196,7 +1305,7 @@ def main():
 
     # 6. STATE.md (agora com PR url e status GitHub)
     project_ok = not github.get("project") or github.get("project_status") == "Done"
-    delivery_ok = pr_ok and pr_url and gh_status == "ok" and project_ok and ci_pass is not False
+    delivery_ok = pr_ok and pr_url and gh_status == "ok" and project_ok and ci_pass is True
     gate = "done" if push_ok and (not delivery or delivery_ok) else "blocked"
     state_md = generate_state(repo, git_info, context, args, state_pr_url, github, branch_prep, gate)
     try:
@@ -1206,6 +1315,10 @@ def main():
     except Exception as e:
         print(f"❌ Falha ao escrever STATE.md: {e}", file=sys.stderr)
         sys.exit(1)
+    if ci_report:
+        from ci_watch import upsert_handoff_ci, upsert_state_ci
+        upsert_handoff_ci(repo, ci_report, handoff_path=handoff_path)
+        upsert_state_ci(repo, ci_metrics, ci_label, branch, state_path=state_path)
 
     # Resumo
     print("\n" + "="*60)

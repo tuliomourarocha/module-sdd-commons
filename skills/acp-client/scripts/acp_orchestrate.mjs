@@ -14,12 +14,13 @@ import * as ui from "./tmr_ui.mjs";
 import * as input from "./tmr_web_input.mjs";
 import * as review from "./tmr_review.mjs";
 import { serveTmr } from "./tmr_web.mjs";
-import { createToolLogger, formatToolEvent, mergeToolUpdate, prepareTools, toolOutput } from "./tmr_tools.mjs";
+import { codegraphServer, createToolLogger, formatToolEvent, mergeToolUpdate, prepareTools, toolOutput } from "./tmr_tools.mjs";
 import { observeDiffs } from "./acp_diffs.mjs";
 import { mcpAgentEnv, observeMcp } from "./tmr_mcp.mjs";
 import { deliveryStart, runDelivery } from "./tmr_delivery.mjs";
-import { changesRequested, fixerFor, phaseProblem, settleStage } from "./tmr_recovery.mjs";
+import { changesRequested, fixerFor, needsCodegraphExploration, phaseProblem, settleStage } from "./tmr_recovery.mjs";
 import { codexRtkEnv, observeRtk, reviewCodexRtk } from "./tmr_rtk.mjs";
+import { createToolSavings } from "./tmr_savings.mjs";
 import { SessionUsage, summarizeUsage } from "./tmr_usage.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -32,10 +33,10 @@ const ROLE_DESC = {
   planner: "planeja produto e arquitetura — produz PRD + PLAN em memória",
   builder: "implementa o plano — código, testes e verificação local",
   reviewer: "revisa arquitetura e risco — parecer APPROVED ou CHANGES_REQUESTED",
-  shipper: "autoriza o hook de entrega a criar o commit, publicar em origin, abrir o PR e sincronizar a issue",
+  shipper: "sincroniza a base, publica a entrega e aguarda os checks do PR antes de encerrar a issue",
 };
 
-const fail = (msg, code = 1) => { console.error(`acp_orchestrate: ${msg}`); process.exitCode = code; throw new Error(msg); };
+const fail = (msg, code = 1) => { throw Object.assign(new Error(msg), { exitCode: code }); };
 const bump = (m, k, n = 1) => m.set(k, (m.get(k) ?? 0) + n);
 const ask = input.ask;
 const askYN = input.confirm;
@@ -136,9 +137,10 @@ const MARK_HOOK = /⟐\s*hook ✓\s*—?\s*([\w-]+)/g;
 const CMD_RE = /^(rtk|codegraph|ast-grep|sg|git|npm|npx|gh|node|py(thon3?)?|pytest|supabase|vercel)\b/;
 
 class Metrics {
-  constructor(saved = {}) {
+  constructor(saved = {}, savings) {
     this.phases = new Map(ROLES.map((r) => [r, { sessions: saved[r] ?? [], skills: new Map(), hooks: new Map(), cmds: new Map() }]));
     this.times = new Map(); // role -> { startedAt, endedAt }
+    this.savings = savings;
   }
   phase(role) { return this.phases.get(role); }
   start(role) { if (!this.times.get(role)) this.times.set(role, { startedAt: Date.now() }); }
@@ -154,7 +156,10 @@ class Metrics {
     const p = this.phase(role);
     for (const m of text.matchAll(MARK_SKILL)) bump(p.skills, m[1]);
     for (const m of text.matchAll(MARK_HOOK)) bump(p.hooks, m[1]);
-    if (/⟐\s*codegraph ✓/.test(text)) bump(p.cmds, "codegraph");
+    if (/⟐\s*codegraph ✓/.test(text)) {
+      bump(p.cmds, "codegraph");
+      this.savings.observe("CodeGraph");
+    }
   }
   addTool(role, title) {
     if (!title) return;
@@ -194,6 +199,14 @@ async function finishCancelledPrompt(response) {
 
 // ------------------------------------------------------------------- run de fase via ACP
 async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, selectEffort, onModel, rolePrompt, task, prevContext, metrics, renderer, mcpServer, reportMcp, rtk, confirmRtk, skillsPrompt, requiredSkills = [], onChange }) {
+  const diagnoseDelivery = role === "shipper";
+  if (!mcpServer && !diagnoseDelivery) {
+    reportMcp("failed");
+    return { stopReason: "error", output: "", codegraphBlocked: true, error: "CodeGraph é obrigatório e o executável codegraph não está no PATH do sdd-acp." };
+  }
+  const codegraphCall = preset.platform === "opencode"
+    ? 'Em Code Mode, use a ferramenta execute com: return await tools.codegraph.codegraph_explore({ query: "símbolos ou arquivos relevantes à tarefa" }); Se o catálogo expuser a exploração diretamente, use o nome exibido (por exemplo, codegraph_codegraph_explore).'
+    : "Use a ferramenta de exploração do servidor MCP codegraph conforme o nome exposto no catálogo desta sessão (codegraph_explore).";
   const toolCalls = new Map();
   const uniqueSession = tools.size;
   const usage = new SessionUsage();
@@ -212,7 +225,7 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
   const files = await observeDiffs(cwd, emit, onChange);
   const logTool = createToolLogger(emit, files.report);
   const child = spawn(preset.command, preset.args, {
-    cwd, env: { ...audit?.env, ...env, PATH: audit?.env.PATH ?? env.PATH, SDD_ACP_MANAGES_SHIPPER: "1" }, stdio: ["pipe", "pipe", "pipe"],
+    cwd, env: { ...audit?.env, ...env, ...metrics.savings.env, PATH: audit?.env.PATH ?? env.PATH, SDD_ACP_MANAGES_SHIPPER: "1" }, stdio: ["pipe", "pipe", "pipe"],
   });
   let spawnError;
   child.on("error", (error) => {
@@ -243,7 +256,12 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
             const skill = tool.rawInput?.name ?? tool.rawInput?.id ?? tool.rawInput?.skill;
             if (typeof skill === "string" && /^[\w.@/-]+$/.test(skill)) bump(metrics.phase(role).skills, skill);
           }
-          if (/(?:^|[_./\s])codegraph(?:[_./\s]|$)/i.test(`${tool.name ?? ""} ${title}`)) bump(metrics.phase(role).cmds, "CodeGraph · consulta ACP");
+          if (/(?:^|[_./\s])codegraph(?:[_./\s]|$)/i.test(`${tool.name ?? ""} ${title}`)) {
+            bump(metrics.phase(role).cmds, "CodeGraph · consulta ACP");
+            metrics.savings.observe("CodeGraph");
+          }
+          const command = Array.isArray(rawCommand) ? rawCommand[0] : title;
+          if (typeof command === "string" && /^(?:ast-grep|sg)(?:\s|$)/.test(command.trim())) metrics.savings.observe("ast-grep");
         }
         // ACP pode fornecer marcadores nas partes de saída, separados do título.
         const output = toolOutput(u, tool.status);
@@ -282,6 +300,7 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
         return { content: text };
       }
       if (m === "fs/write_text_file") {
+        if (diagnoseDelivery) throw new Error("O diagnóstico do shipper permite leitura do worktree.");
         const p = path.resolve(cwd, req.params?.path ?? "");
         if (!p.startsWith(cwd + path.sep) && p !== cwd) throw new Error(`fora do cwd: ${p}`);
         await files.write(p, async () => {
@@ -297,7 +316,7 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
   try {
     const init = await rpc.request("initialize", {
       protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: false },
+      clientCapabilities: { fs: { readTextFile: true, writeTextFile: !diagnoseDelivery }, terminal: false },
     }, 60_000).catch((e) => {
       if (authRequired(e)) fail(`harness pediu auth — rode: ${preset.authHint}`, 3);
       fail(`initialize falhou: ${e.message}`, 4);
@@ -356,7 +375,8 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
       }
     });
 
-    const prompt = [rolePrompt, task, prevContext, skillsPrompt].filter(Boolean).join("\n\n");
+    const codegraphPrompt = `CodeGraph é obrigatório nesta fase. Comece consultando o repositório pelo MCP CodeGraph e use a resposta na tarefa. ${codegraphCall}`;
+    const prompt = [rolePrompt, !diagnoseDelivery && codegraphPrompt, task, prevContext, skillsPrompt].filter(Boolean).join("\n\n");
     const reportVersion = usage.reportVersion;
     const promptResponse = rpc.request("session/prompt", {
       sessionId,
@@ -402,15 +422,46 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
       usage.addTurn(reminder?.usage, pricing, { reportVersion });
     }
 
-    const finalText = phaseText.get(role) ?? "";
+    if (stopRequested) {
+      phaseText.delete(role);
+      return { stopReason: "cancelled", output: "" };
+    }
+
+    const result = { stopReason: res?.stopReason ?? "error", output: phaseText.get(role) ?? "" };
+    if (!diagnoseDelivery && !mcp.hasExploration() && needsCodegraphExploration(result, { requireVerdict: role === "reviewer" })) {
+      warn(`CodeGraph · consulta obrigatória pendente · nova tentativa no ${role}`);
+      phaseText.set(role, "");
+      const skillDeclarations = requiredSkills.length ? " Inclua as declarações SKILL_APLICADA de todas as skills obrigatórias." : "";
+      const reportVersion = usage.reportVersion;
+      const reminder = rpc.request("session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text: `${codegraphPrompt} O servidor ainda não entregou um resultado de exploração para esta sessão. Consulte agora e entregue novamente o artefato completo da fase, revisto à luz da consulta e seguindo o contrato de saída.${skillDeclarations}` }],
+      });
+      try {
+        const retry = await Promise.race([stopped, reminder]);
+        usage.addTurn((stopRequested ? await finishCancelledPrompt(reminder) : retry)?.usage, pricing, { reportVersion });
+        if (stopRequested) return { stopReason: "cancelled", output: "" };
+        result.stopReason = retry?.stopReason ?? "error";
+        result.output = phaseText.get(role) ?? "";
+      } catch (error) {
+        return { ...result, output: "", codegraphBlocked: true, error: `CodeGraph · tentativa obrigatória falhou no ${role}: ${error.message}` };
+      } finally {
+        phaseText.delete(role);
+      }
+      if (!mcp.hasExploration()) {
+        return { ...result, codegraphBlocked: true, error: `CodeGraph é obrigatório. O MCP não retornou uma exploração válida para o ${role}.` };
+      }
+    }
+    if (mcp?.hasExploration()) input.log("tool", `CodeGraph · consulta MCP verificada · ${role}`);
     phaseText.set(role, "");
 
-    return { stopReason: res?.stopReason ?? "error", output: finalText };
+    return result;
   } catch (error) {
     throw spawnError ?? error;
   } finally {
     input.setStopPhase(null);
     input.setSteering(null);
+    input.clearPrompts();
     try { mcp?.close(); } catch (error) { warn(`Falha ao concluir o monitoramento MCP · ${error.message}`); }
     if (sessionId) { try { rpc.notify("session/cancel", { sessionId }); } catch {} }
     child.stdin?.end();
@@ -428,6 +479,9 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
 
 // ------------------------------------------------------------------- role prompts
 async function rolePromptFor(role) {
+  if (role === "shipper") {
+    return "Você é o shipper da squad SDD em um turno de diagnóstico. Examine o erro dos hooks e responda à orientação do operador usando apenas inspeção local. O orquestrador executa a entrega e o CI. Saída: === SHIP === com a causa, evidência e encaminhamento.";
+  }
   const file = path.join(SOURCE_ROOT, "agents", `${role}.agent.md`);
   try {
     const raw = await fs.readFile(file, "utf8");
@@ -436,11 +490,9 @@ async function rolePromptFor(role) {
       ? `Seu escopo é PLANEJAR — NÃO implemente nem edite arquivos de código (isso é do builder). Se a tarefa estiver clara, NÃO entreviste — produza PRD/PLAN direto; use steering só se houver ambiguidade BLOQUEANTE. Saída: === PRD === (max 1 página) e === PLAN === (subtasks [Front]/[Back]/[Infra], dependências, critérios de aceite). Inclua até três linhas SKILL_SEARCH: <termo> com tecnologias ou práticas públicas (1 a 3 palavras em inglês cada), escolhidas pelo título, descrição da issue e contexto técnico. Não inclua nomes privados, URLs ou trechos de código nessas linhas. O console busca as skills e abre a revisão Lavish após o turno. NÃO escreva em .planning/.`
       : role === "builder"
         ? `=== RESUMO === (o que fez, arquivos alterados, decisões, pendências). Implemente direto nos arquivos do repo.`
-        : role === "reviewer"
-          ? `=== PARECER === (arquitetura/risco/bloqueios; verdict APPROVED ou CHANGES_REQUESTED).`
-          : `No ACP, o orquestrador executa e verifica o hook de entrega no seu gate. Sua tarefa é examinar se a entrega está pronta e informar impedimentos; use apenas inspeção para esta fase. Saída: === SHIP === com pendências concretas, se houver.`;
+        : `=== PARECER === (arquitetura/risco/bloqueios; verdict APPROVED ou CHANGES_REQUESTED).`;
     return `Você é o macro ${role.toUpperCase()} da squad SDD, executando via ACP em um harness externo. Siga o seu papel:\n\n${body.slice(0, 12_000)}\n\nCONTRATO DE SAÍDA (texto, no fim da resposta): ${contract}` +
-      `\n\nFERRAMENTAS DA SQUAD: comece a exploração de código e impacto pelo MCP codegraph (codegraph_explore). Nos comandos shell, use o hook nativo do RTK para reescrita automática; os hooks determinísticos da squad (⟐ hook ✓) rodam nas edições. Se algo impedir a conclusão da fase, escreva uma linha BLOQUEIO: <causa concreta e evidência>.`;
+      `\n\nFERRAMENTAS DA SQUAD: nos comandos shell, use o hook nativo do RTK para reescrita automática; os hooks determinísticos da squad (⟐ hook ✓) rodam nas edições. Se algo impedir a conclusão da fase, escreva uma linha BLOQUEIO: <causa concreta e evidência>.`;
   } catch {
     return `Você é o macro ${role.toUpperCase()} da squad SDD. Retorne === ${role.toUpperCase()} === no fim da resposta.`;
   }
@@ -577,10 +629,23 @@ async function main() {
   let blocker = saved?.blocker ?? null;
   const statuses = Object.fromEntries(ROLES.map((role) => [role, saved?.statuses?.[role] === "completed" ? "completed" : "queued"]));
   if (!delivery.verified) statuses.shipper = "queued";
-  const metrics = new Metrics(saved?.usage);
-  const checkpoint = () => input.send({ type: "checkpoint", data: {
-    harness, issue, semanticContext, outputs, approvedSkills, installedSkills, models, statuses, delivery, recoveryNotes, blocker, usage: metrics.usageByRole(),
-  } });
+  const savings = createToolSavings({ enabled: integrations.rtk, cwd, scratch: process.env.SDD_TMR_TMP,
+    saved: saved?.savings, legacy: !!saved && !saved.savings });
+  if (semanticContext) savings.observe("CodeGraph");
+  const metrics = new Metrics(saved?.usage, savings);
+  let checkpointSavings;
+  const checkpoint = () => {
+    const snapshot = savings.summary();
+    checkpointSavings = JSON.stringify(snapshot);
+    input.send({ type: "checkpoint", data: {
+      harness, issue, semanticContext, outputs, approvedSkills, installedSkills, models, statuses, delivery, recoveryNotes, blocker,
+      usage: metrics.usageByRole(), savings: snapshot,
+    } });
+  };
+  const collectSavings = async () => {
+    await savings.refresh();
+    if (JSON.stringify(savings.summary()) !== checkpointSavings) checkpoint();
+  };
   checkpoint();
   const publish = () => {
     const totals = metrics.totals();
@@ -591,6 +656,7 @@ async function main() {
         ...summarizeUsage(metrics.phase(role).sessions),
       })),
       tokens: totals.tokens, cost: totals.cost, costEstimated: totals.costEstimated, costPartial: totals.costPartial,
+      savings: savings.summary(),
       contextUsed: session?.contextUsed ?? null, contextSize: session?.contextSize ?? null,
       tools: [...[...tools].filter(([key]) => key.startsWith("setup:")).map(([, tool]) => tool),
         ...[...tools].filter(([key]) => !key.startsWith("setup:")).slice(-20).map(([, tool]) => tool)],
@@ -646,48 +712,48 @@ async function main() {
       return pickModelForRole(harness, role, catalog, previous);
     };
     const rolePrompt = [await rolePromptFor(role), instructions].filter(Boolean).join("\n\n");
-    do {
-      statuses[role] = "running";
-      metrics.start(role);
-      publish();
-      const { prompt: skillsPrompt, error } = await prepareSkills();
-      if (error) return { error };
-      phaseText.set(role, "");
-      catalog = undefined;
-      // O planner roda antes da aprovação e o shipper só inspeciona.
-      const requiredSkills = role === "builder" || role === "reviewer" ? availableSkills : [];
-      const result = await runPhase({
-        preset, cwd, role, model: models[role], forcedModel, selectModel,
-        selectEffort: (...args) => pickEffortForRole(role, roleDefault, ...args),
-        onModel: (selected) => { models[role] = selected; },
-        rolePrompt, task, prevContext: context, metrics, renderer: makeRenderer(role), mcpServer: integrations.mcpServer,
-        rtk: integrations.rtk, confirmRtk,
-        skillsPrompt, requiredSkills,
-        // O que o builder alterar é o escopo da entrega; o resto do worktree não é commitado.
-        onChange: role === "builder" ? (file) => { if (!delivery.files.includes(file)) delivery.files.push(file); } : undefined,
-        reportMcp: (status) => {
-          mcpStatus = { ...mcpStatus, status, role };
-          if (status === "connected") input.log("tool", `CodeGraph · conexão MCP verificada · ${role}`);
-          if (status === "failed") input.log("warn", `CodeGraph · falha na conexão MCP · ${role}`);
-          publish();
-        },
-      });
+    statuses[role] = "running";
+    metrics.start(role);
+    publish();
+    const { prompt: skillsPrompt, error } = role === "shipper" ? {} : await prepareSkills();
+    if (error) return { error };
+    phaseText.set(role, "");
+    catalog = undefined;
+    const requiredSkills = role === "builder" || role === "reviewer" ? availableSkills : [];
+    const savingsTimer = setInterval(collectSavings, 2000);
+    collectSavings();
+    const result = await runPhase({
+      preset, cwd, role, model: models[role], forcedModel, selectModel,
+      selectEffort: (...args) => pickEffortForRole(role, roleDefault, ...args),
+      onModel: (selected) => { models[role] = selected; },
+      rolePrompt, task, prevContext: context, metrics, renderer: makeRenderer(role), mcpServer: codegraphServer(cwd),
+      rtk: integrations.rtk, confirmRtk,
+      skillsPrompt, requiredSkills,
+      // O que o builder alterar é o escopo da entrega; o resto do worktree não é commitado.
+      onChange: role === "builder" ? (file) => { if (!delivery.files.includes(file)) delivery.files.push(file); } : undefined,
+      reportMcp: (status) => {
+        mcpStatus = { ...mcpStatus, status, role };
+        if (status === "connected") input.log("tool", `CodeGraph · conexão MCP verificada · ${role}`);
+        if (status === "failed") input.log("warn", `CodeGraph · falha na conexão MCP · ${role}`);
+        publish();
+      },
+    }).finally(async () => {
+      clearInterval(savingsTimer);
+      await savings.finishPhase();
       checkpoint();
-      if (result.stopReason !== "cancelled") {
-        const missing = review.unappliedSkills(result.output, requiredSkills);
-        if (!missing.length) {
-          for (const { id } of requiredSkills) bump(metrics.phase(role).skills, id);
-          return result;
-        }
-        // Bloqueio ou veredito negativo têm prioridade: a skill é cobrada na próxima rodada.
-        if (phaseProblem(result, { requireVerdict: role === "reviewer" })) return result;
-        return { ...result, error: `O ${role} não aplicou as skills aprovadas: ${missing.join(", ")}.` };
+      publish();
+    });
+    if (result.stopReason !== "cancelled") {
+      const missing = review.unappliedSkills(result.output, requiredSkills);
+      if (!missing.length) {
+        for (const { id } of requiredSkills) bump(metrics.phase(role).skills, id);
+        return result;
       }
-      statuses[role] = "waiting";
-      checkpoint();
-      publish();
-    } while (await askYN(`Reiniciar o agente ${role}?`, "s", "O agente retoma com o mesmo contexto."));
-    return null;
+      // Bloqueio ou veredito negativo têm prioridade: a skill é cobrada na próxima rodada.
+      if (phaseProblem(result, { requireVerdict: role === "reviewer" })) return result;
+      return { ...result, error: `O ${role} não aplicou as skills aprovadas: ${missing.join(", ")}.` };
+    }
+    return { ...result, error: `O agente ${role} foi interrompido. A fase pode ser retomada com o contexto atual.` };
   };
 
   const callRecoveryAgent = async (role, context, instructions, question, detail) => {
@@ -697,7 +763,7 @@ async function main() {
     statuses[role] = "waiting";
     publish();
     try {
-      if (!await askYN(question, "s", detail)) return null;
+      if (question && !await askYN(question, "s", detail)) return null;
       return await runAgent(role, context, instructions);
     } finally {
       statuses[role] = status;
@@ -706,22 +772,58 @@ async function main() {
     }
   };
 
-  // Handoff fixo, sem agente de diagnóstico: só o builder corrige, e só com aprovação.
-  async function recover(role, error, result) {
+  // Alterações de código ficam no builder e passam novamente pelo reviewer.
+  async function recover(role, error, result, { confirmed = false, guidance = "" } = {}) {
     const fixer = fixerFor(role, result);
     if (!fixer) return null;
     const next = role === "reviewer" ? "Depois da correção o reviewer revisa de novo." : "Depois da correção o fluxo volta ao reviewer antes da entrega.";
-    const repair = await callRecoveryAgent(fixer, `${contextFor()}\n\n=== BLOQUEIO EM ${role.toUpperCase()} ===\n${error}`,
-      "Corrija somente os bloqueios apontados, dentro do escopo do seu papel. O orquestrador cuida do commit, push e PR no gate do shipper. Registre a evidência da correção ou informe BLOQUEIO: <ação necessária>.",
-      `O ${role} apontou bloqueios. Acionar o ${fixer} para corrigir?`, `${next}\n\n${error.slice(-4000)}`);
+    const repair = await callRecoveryAgent(fixer, `${contextFor()}\n\n=== BLOQUEIO EM ${role.toUpperCase()} ===\n${error}\n${guidance}`,
+      "Corrija os bloqueios apontados dentro do seu escopo. Se houver um cherry-pick em andamento, conclua-o depois de resolver os conflitos e preserve a branch da entrega. O orquestrador cuida do commit da entrega, do push e do PR. Registre a evidência da correção ou informe BLOQUEIO: <ação necessária>.",
+      confirmed ? null : `O ${role} apontou bloqueios. Acionar o ${fixer} para corrigir?`, `${next}\n\n${error.slice(-4000)}`);
     if (!repair) return null;
-    const notes = `Bloqueio apontado pelo ${role}:\n${error.slice(-3000)}\n\nCorreção do ${fixer}:\n${repair.output.slice(-4500)}`;
     const problem = phaseProblem(repair);
+    const notes = `Bloqueio apontado pelo ${role}:\n${error.slice(-3000)}\n\nCorreção do ${fixer}:\n${(repair.output ?? "").slice(-4500)}`;
     if (problem) return { notes: `${notes}\n${problem}` };
     recoveryNotes.push(notes);
     checkpoint();
     // Código alterado depois do review: a aprovação anterior não vale mais para a entrega.
     return role === "shipper" ? { rewind: true } : { ready: true, notes };
+  }
+
+  async function chooseRecovery(role, error, result) {
+    const fixer = fixerFor(role, result);
+    const options = [
+      ["retry", role === "shipper" ? "Reexecutar os hooks de entrega" : `Executar o ${role} novamente`],
+      ["guide", role === "shipper" ? "Conversar com o shipper sobre a falha" : `Enviar orientação e executar o ${role}`],
+      ...(fixer ? [["fix", `Acionar o ${fixer} para corrigir`]] : []),
+      ["pause", "Pausar e retomar depois"],
+    ];
+    let details = error;
+    while (true) {
+      const index = await input.select(`Retomar etapa · ${role}`, options.map(([, label]) => label), 1, details.slice(-4000));
+      const action = options[index][0];
+      if (action === "pause") return false;
+      if (action === "retry") return { notes: details === error ? "" : details.slice(error.length).trim() };
+      const guidance = await ask("Orientação para o agente", { hint: "Use este campo para acrescentar contexto à falha." });
+      if (action === "guide" && role !== "shipper") return { notes: guidance };
+      try {
+        if (action === "fix") {
+          const repair = await recover(role, details, result, { confirmed: true, guidance });
+          if (repair?.rewind || repair?.ready) return repair;
+          if (repair?.notes) details = `${error}\n\n${repair.notes}`;
+        } else {
+          const diagnosis = await callRecoveryAgent(role, `${contextFor()}\n\n${details}\n\n${guidance}`,
+            "Diagnostique o bloqueio relatado e indique a ação para a próxima tentativa.");
+          details = `${error}\n\n${diagnosis.output || phaseProblem(diagnosis)}`;
+        }
+      } catch (failure) {
+        details = `${error}\n\n${failure.message}`;
+      }
+      blocker = { role, error: details };
+      checkpoint();
+      publish();
+      input.log("warn", details);
+    }
   }
 
   try {
@@ -732,40 +834,38 @@ async function main() {
       statuses[role] = "waiting";
       publish();
       let phaseApproved = false;
-      let shipperReady = false;
       const settled = await settleStage({
         resumeContext: blocker?.role === role ? blocker.error : "",
         async run(previous) {
           if (!phaseApproved) {
-            const { error } = await prepareSkills();
-            if (error) return { error };
             statuses[role] = "waiting";
             publish();
-            if (!(await askYN(`Iniciar o agente ${role}?`, "s", ROLE_DESC[role]))) return null;
+            const title = role === "shipper" ? "Executar os hooks do shipper?" : `Iniciar o agente ${role}?`;
+            if (!(await askYN(title, "s", ROLE_DESC[role]))) return null;
             phaseApproved = true;
           }
-          const scope = (role === "reviewer" || role === "shipper") &&
+          const scope = role === "reviewer" &&
             `=== ARQUIVOS DESTA ENTREGA ===\n${delivery.files.join("\n") || "(nenhum)"}\n` +
             "Somente eles serão commitados. Outros arquivos pendentes no worktree não pertencem a esta issue: ignore-os, eles não são bloqueio.";
           const context = [contextFor(), scope, previous && `=== RETOMADA ===\n${previous}`].filter(Boolean).join("\n\n");
-          if (role !== "shipper" || !shipperReady) {
+          if (role !== "shipper") {
             const result = await runAgent(role, context);
             if (!result) return null;
             const error = phaseProblem(result, { requireVerdict: role === "reviewer" });
-            if (error) return { error, changesRequested: role === "reviewer" && changesRequested(result) };
+            if (error) return { error, codegraphBlocked: result.codegraphBlocked, changesRequested: role === "reviewer" && changesRequested(result) };
             outputs[role] = result.output;
           }
 
           if (role === "shipper") {
-            shipperReady = true;
             statuses[role] = "running";
+            metrics.start(role);
             publish();
             const published = await runDelivery({ root: SOURCE_ROOT, cwd, issue, delivery, checkpoint,
               outputs: { ...outputs, builder: [outputs.builder, ...recoveryNotes.slice(-6)].filter(Boolean).join("\n\n") },
               report: (level, line) => { input.log(level, line); metrics.scanToolOutput(role, line); } });
             delivery.verified = published.verified;
             if (published.error) return published;
-            outputs.shipper += `\n\nCommit ${published.verified.commit} confirmado em origin/${published.verified.branch}\n${published.details}`;
+            outputs.shipper = `Commit ${published.verified.commit} confirmado em origin/${published.verified.branch}\n${published.details}`;
           } else if (role === "planner") {
             statuses[role] = "waiting";
             publish();
@@ -777,8 +877,9 @@ async function main() {
           }
           return { completed: true };
         },
-        recover: (error, result) => availableSkills.length === approvedSkills.length ? recover(role, error, result) : null,
-        wait: (error) => askYN(`Rodar o ${role} novamente?`, "s", `${error}\n\nEscolha Não para pausar e retomar depois.`),
+        recover: (error, result) => role === "reviewer" && availableSkills.length === approvedSkills.length
+          ? recover(role, error, result) : null,
+        wait: (error, result) => chooseRecovery(role, error, result),
         onBlocked(error) {
           statuses[role] = "blocked";
           input.setRole(role);
@@ -825,7 +926,7 @@ if (process.send) {
   } catch (error) {
     input.log("warn", error.message);
     input.send({ type: "finish", status: "failed" });
-    process.exitCode = 1;
+    process.exitCode = error.exitCode ?? 1;
   } finally {
     process.disconnect();
   }

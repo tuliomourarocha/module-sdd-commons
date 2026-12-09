@@ -22,8 +22,8 @@ O console aceita `--cwd <repo>`, `--agent opencode|codex|claude`, `--model <id>`
 
 Na página, escolha o harness, decida sobre a instalação de artefatos e a limpeza
 de `.planning/` e indique a issue do GitHub. O console verifica `gh auth status`
-antes de ler a issue. Aprove as fases planner, builder, reviewer e shipper
-e escolha um modelo por fase, salvo quando `--model` estiver definido.
+antes de ler a issue. Aprove as fases planner, builder, reviewer e shipper.
+Nos turnos ACP, escolha um modelo salvo quando `--model` estiver definido.
 
 A página reúne permissões ACP, mensagens ao agente, logs e métricas por fase.
 Expanda uma chamada em **Ferramentas** para consultar comandos, parâmetros,
@@ -46,17 +46,18 @@ do agente. Com a seleção vazia, o agente pode recorrer às
 skills locais da tarefa. O feedback do plano segue para o builder.
 
 Se o reviewer responder `CHANGES_REQUESTED`, o console pergunta se deve acionar
-o builder; aprovada a correção, o reviewer revisa de novo. Uma falha de entrega
-segue builder → reviewer → shipper. Bloqueios do planner ou do builder voltam
-para o usuário, e a mesma fase repete.
+o builder. Aprovada a correção, o reviewer revisa de novo. Se uma fase falhar,
+use **Retomar etapa** para tentar novamente, orientar o agente ou pausar.
 Harnesses com steering nativo recebem mensagens durante o turno. Os demais
 recebem a mensagem em um turno extra.
 
-No gate do shipper, o ACP executa o hook determinístico e exige que `origin`
-confirme o SHA da entrega. Se uma fase falhar, um agente diagnostica o bloqueio
-e encaminha a correção ao papel responsável. Depois da correção, a fase é
-verificada novamente. Bloqueios que exigem intervenção humana ficam no console
-com opção de verificar novamente ou pausar e retomar pelo checkpoint da sessão.
+O gate do shipper executa os hooks diretamente. A entrega começa em uma branch
+criada a partir da `develop` remota atualizada e reaproveita essa branch nas
+novas tentativas. O hook publica o commit e aguarda o CI do PR para o SHA da
+entrega antes de fechar a issue. Em caso de falha, você pode repetir os hooks ou
+pedir um diagnóstico ao shipper. Se o builder corrigir o código, a entrega
+volta ao reviewer. Use **Retomar execução** após pausar. O checkpoint fica
+disponível enquanto o servidor do TMR estiver aberto.
 
 O modo de uma subtask, `sdd-acp client`, continua disponível para macros e
 automações. A opção `--ui lavish` desse modo abre um console de steering durante o turno.
