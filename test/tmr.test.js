@@ -11,7 +11,7 @@ import { codexRtkEnv, observeRtk, reviewCodexRtk } from "../skills/acp-client/sc
 import { mcpAgentEnv, observeMcp } from "../skills/acp-client/scripts/tmr_mcp.mjs";
 import { fileURLToPath } from "node:url";
 import { SessionUsage, summarizeUsage } from "../skills/acp-client/scripts/tmr_usage.mjs";
-import { applyReviewPrompts, buildReviewHtml, prepareApprovedSkills } from "../skills/acp-client/scripts/tmr_review.mjs";
+import { applyReviewPrompts, buildReviewHtml, prepareApprovedSkills, unappliedSkills } from "../skills/acp-client/scripts/tmr_review.mjs";
 
 test("o console oferece Claude junto de OpenCode e Codex", { timeout: 5000 }, async (t) => {
   const orchestrator = fileURLToPath(new URL("../skills/acp-client/scripts/acp_orchestrate.mjs", import.meta.url));
@@ -428,4 +428,12 @@ test("registra cada consulta do RTK e preserva a resposta do hook nativo", { ski
     { status: "falhou", command: "false" },
     { status: "sem reescrita", command: "printf ok" },
   ]);
+});
+
+test("só aceita a skill aprovada como aplicada quando há declaração com evidência", () => {
+  const skills = [{ id: "owner/repo/first" }, { id: "owner/repo/second" }];
+  assert.deepEqual(unappliedSkills("Usei owner/repo/first.", skills), ["owner/repo/first", "owner/repo/second"]);
+  assert.deepEqual(unappliedSkills("SKILL_APLICADA: owner/repo/first — src/a.ts\nSKILL_APLICADA: owner/repo/second", skills),
+    ["owner/repo/second"]);
+  assert.deepEqual(unappliedSkills("- **SKILL_APLICADA**: `owner/repo/first` — src/a.ts\nSKILL_APLICADA: owner/repo/second - rota", skills), []);
 });

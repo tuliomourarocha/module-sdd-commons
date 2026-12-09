@@ -260,7 +260,7 @@ O `harness` (V2) orquestra 3 fluxos com 4 macros + hooks (`planner`, `builder`, 
 |--------|-------|-------------------|
 | `harness` | Orquestra `feature/project/bugfix` via `task()` | — |
 | `planner` | Planeja — PRD, PLAN, arquitetura + cria o backlog no GitHub (issues/épics, labels de prioridade, milestones de sprints) | `po-assistant`, `grill-me`, `mermaid-diagrams`, `clean-architecture`, `github-cli` |
-| `builder` | Implementa — full-stack + infra mínima + move o card para execução (nunca cria) | `clean-architecture`, `nextjs-app-router-patterns`, `supabase-postgres-best-practices` |
+| `builder` | Implementa — full-stack + infra mínima + move o card para execução (nunca cria) | `clean-architecture`, `solid`, `clean-code` + skills do skills.sh aprovadas |
 | `reviewer` | Revisa — só arquitetura técnica/software | `clean-architecture`, `solid`, `clean-code` |
 | `shipper` (hook) | Finaliza — baixa/atualiza a develop e cria branch a partir dela (nunca push direto na develop/main), PR `--base develop` (nunca main), git/CI/issue-close (encerra a issue, nunca cria)/STATE/HANDOFF via `hooks/shipper.py` + `plugins/shipper.ts` (fallback minimal) | `state-manager`, `git-commit`, `github-cli` **obrigatória no fallback** (carregar antes de qualquer operação de issues) |
 

@@ -40,11 +40,11 @@ Revisa **arquitetura e qualidade de software**, não guard rails. Lint, typechec
 ## Skills
 - `find-skills` — **única skill de referência deste agente: não há skills dedicadas fixas.** Para qualquer operação de review, descubra a skill correta: carregue `find-skills` → busque **só na pasta local `skills/`** (`python3 skills/find-skills/scripts/find_skill.py '<query>'` — sem rede) → leia e siga o `SKILL.md` da skill encontrada. Se nada adequado for encontrado, avalie com o critério deste arquivo. **Proibido** `npx skills`/busca externa. Mapeamento operação → query:
   - Dependency Rule, SOLID, nomes, funções <20 linhas, boundaries → `clean architecture solid clean code`
-  - Arquitetura de tipos (sem rodar tsc), `no any` como princípio → `typescript`
-  - Padrões App Router, Server/Client, composição → `nextjs app router react`
   - Aderência a diagramas do PLAN → `mermaid diagram`
   - **Apenas escopo arquitetural** de UI: tokens como sistema, coerência design→código; NÃO roda verificação runtime (hooks fazem) → `frontend design`
   - Auditoria arquitetural de a11y/design (consulta via `WebFetch` quando `[Front]` existe, não lint) → `web design guidelines`
+
+  **Skills aprovadas pelo usuário (obrigatórias):** se o contexto trouxer o bloco `SKILLS DE USO OBRIGATÓRIO`, aplique cada uma delas. Elas têm precedência sobre a busca local e sobre a proibição de skills externas acima, e cada uma exige no fim da resposta a linha `SKILL_APLICADA: <id> — <onde e como foi aplicada>`.
 
 ## Memória e Política de Artefatos
 

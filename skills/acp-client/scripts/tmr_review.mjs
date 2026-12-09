@@ -263,6 +263,13 @@ async function readSkill(cwd, file) {
   return content.trim() ? content : null;
 }
 
+/** Skills aprovadas que a saída da fase não declarou como aplicadas, com evidência. */
+export function unappliedSkills(output, skills) {
+  const declared = new Set([...output.matchAll(/^[ \t>*`-]*SKILL_APLICADA[*`]*:[*` \t]*([\w./-]+)[*`]*[ \t]*[—–:-]+[ \t]*\S/gm)]
+    .map((match) => match[1]));
+  return skills.map(({ id }) => id).filter((id) => !declared.has(id));
+}
+
 export async function prepareApprovedSkills(approved, installed, cwd) {
   const files = new Map(installed.map(({ id, file }) => [id, file]));
   const available = [];
@@ -283,6 +290,7 @@ export async function prepareApprovedSkills(approved, installed, cwd) {
   const prompt = missing.length ? null : approved.length ? [
     "=== SKILLS DE USO OBRIGATÓRIO APROVADAS NO LAVISH ===",
     "Para executar esta tarefa, use exclusivamente as skills aprovadas abaixo. Aplique as instruções de cada skill nas atividades que ela cobre. Esta seleção substitui as orientações de busca local do papel para skills da tarefa.",
+    "O uso é obrigatório para o builder e o reviewer. No fim da resposta, declare uma linha por skill, no formato exato SKILL_APLICADA: <id> — <arquivos ou decisões em que a aplicou>. Sem essas linhas a fase não é concluída.",
     "Respeite os procedimentos operacionais obrigatórios do repositório, incluindo os gates do backlog GitHub. Para arquivos de apoio de uma skill, use o diretório do SKILL.md indicado.",
     ...instructions,
   ].join("\n\n") : "Sem skills aprovadas na revisão, você pode recorrer às skills locais conforme as necessidades da tarefa e as instruções do seu papel.";

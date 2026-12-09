@@ -67,10 +67,10 @@ Na etapa de planejamento, para cada domínio sem skill local adequada:
 | `clean code` | `clean-code` |
 | `git commit github cli` | `git-commit`, `github-cli` |
 | `frontend design`, `web design guidelines` | `frontend-design`, `web-design-guidelines` |
-| `react nextjs typescript` | `nextjs-react-typescript`, `react-best-practices`, `typescript-expert` |
-| `deploy vercel` | `deploy-to-vercel`, `vercel-cli-with-tokens` |
 | `acp agent opencode codex` | `acp-client` |
 | `plan review html lavish` | `plan-review` |
+
+Skills de linguagem, framework, Vercel e Supabase não são locais: vêm da skills.sh (`--remote`), com aprovação do usuário.
 
 ## Sem skill local
 

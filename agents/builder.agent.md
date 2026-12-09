@@ -47,15 +47,14 @@ Implementa o que o planner planejou. Full-stack: backend, frontend e infra míni
   - Escopo/quantidade de código (**padrão em toda implementação**, nível `full`): menor mudança que resolve o problema inteiro → `minimal change smallest diff`
   - Camadas, Dependency Rule, SOLID → `clean architecture solid`
   - Qualidade de código → `clean code`
-  - App Router, Server/Client, hooks → `nextjs app router react`
   - UI (quando `PLAN.md` tem Design Tokens/`[Front]`): paleta/tipografia/layout/assinatura, hero como tese, 2 passes → `frontend design`
   - Guardrail de UI (quando PLAN tem `Design Compliance Checklist`): a11y, focus-visible, forms, animation, images, i18n → `web design guidelines`
-  - Migrations, RLS, schema → `supabase postgres`
-  - Strict, generics, monorepo → `typescript`
   - Commits e PRs (commit local, push só via shipper se quiser) → `git commit github cli`
   - Backlog GitHub (mover issue para execução — só mover/atualizar, nunca criar) → `github issues`
   - Governança de escopo: a estrutura segue o PLAN e a skill de arquitetura descoberta; a skill de escopo mínimo governa o tamanho da mudança
   - Delegar implementação a OpenCode/Codex via ACP (com interação do usuário no meio do processo) → `acp agent opencode codex`
+
+  **Skills aprovadas pelo usuário (obrigatórias):** se o contexto trouxer o bloco `SKILLS DE USO OBRIGATÓRIO`, aplique cada uma delas. Elas têm precedência sobre a busca local e sobre a proibição de skills externas acima, e cada uma exige no fim da resposta a linha `SKILL_APLICADA: <id> — <onde e como foi aplicada>`.
 
 ## Memória e Política de Artefatos
 

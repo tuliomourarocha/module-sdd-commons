@@ -22,25 +22,15 @@ dependencies:
     - tuliomourarocha/module-sdd-commons/skills/clean-architecture
     - tuliomourarocha/module-sdd-commons/skills/clean-code
     - tuliomourarocha/module-sdd-commons/skills/solid
-    - tuliomourarocha/module-sdd-commons/skills/typescript-expert
-    - tuliomourarocha/module-sdd-commons/skills/typescript-react-reviewer
 
-    - tuliomourarocha/module-sdd-commons/skills/nextjs-app-router-patterns
-    - tuliomourarocha/module-sdd-commons/skills/nextjs-react-typescript
-    - tuliomourarocha/module-sdd-commons/skills/nextjs-supabase-auth
-    - tuliomourarocha/module-sdd-commons/skills/supabase-postgres-best-practices
-    - tuliomourarocha/module-sdd-commons/skills/react-best-practices
     - tuliomourarocha/module-sdd-commons/skills/frontend-design
     - tuliomourarocha/module-sdd-commons/skills/web-design-guidelines
-    - tuliomourarocha/module-sdd-commons/skills/clerk-nextjs-patterns
 
     - tuliomourarocha/module-sdd-commons/skills/webapp-testing
 
     - tuliomourarocha/module-sdd-commons/skills/git-commit
     - tuliomourarocha/module-sdd-commons/skills/github-cli
     - tuliomourarocha/module-sdd-commons/skills/github-actions-docs
-    - tuliomourarocha/module-sdd-commons/skills/deploy-to-vercel
-    - tuliomourarocha/module-sdd-commons/skills/vercel-cli-with-tokens
 
     - tuliomourarocha/module-sdd-commons/skills/state-manager
     - tuliomourarocha/module-sdd-commons/skills/caveman

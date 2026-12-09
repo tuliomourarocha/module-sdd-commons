@@ -193,7 +193,7 @@ async function finishCancelledPrompt(response) {
 }
 
 // ------------------------------------------------------------------- run de fase via ACP
-async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, selectEffort, onModel, rolePrompt, task, prevContext, metrics, renderer, mcpServer, reportMcp, rtk, confirmRtk, skillsPrompt, onChange }) {
+async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, selectEffort, onModel, rolePrompt, task, prevContext, metrics, renderer, mcpServer, reportMcp, rtk, confirmRtk, skillsPrompt, requiredSkills = [], onChange }) {
   const toolCalls = new Map();
   const uniqueSession = tools.size;
   const usage = new SessionUsage();
@@ -386,6 +386,20 @@ async function runPhase({ preset, cwd, role, model, forcedModel, selectModel, se
         prompt: [{ type: "text", text: leftover.join("\n\n") }],
       });
       usage.addTurn(res2?.usage, pricing, { reportVersion });
+    }
+
+    // Cobra uma vez, na mesma sessão, as skills aprovadas que o agente não declarou ter aplicado.
+    const answer = phaseText.get(role) ?? "";
+    const missing = review.unappliedSkills(answer, requiredSkills);
+    if (missing.length && !stopRequested && !phaseProblem({ stopReason: res?.stopReason, output: answer })) {
+      warn(`Skills aprovadas sem declaração de uso · ${missing.join(", ")} · cobrando o ${role}.`);
+      phaseText.set(role, `${answer}\n`);
+      const reportVersion = usage.reportVersion;
+      const reminder = await rpc.request("session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text: `O usuário aprovou estas skills como obrigatórias e sua resposta não declarou o uso: ${missing.join(", ")}. Releia as instruções de cada uma, revise seu trabalho aplicando-as agora e declare uma linha por skill: SKILL_APLICADA: <id> — <onde e como foi aplicada>. Mantenha o restante do contrato de saída.` }],
+      });
+      usage.addTurn(reminder?.usage, pricing, { reportVersion });
     }
 
     const finalText = phaseText.get(role) ?? "";
@@ -640,13 +654,15 @@ async function main() {
       if (error) return { error };
       phaseText.set(role, "");
       catalog = undefined;
+      // O planner roda antes da aprovação e o shipper só inspeciona.
+      const requiredSkills = role === "builder" || role === "reviewer" ? availableSkills : [];
       const result = await runPhase({
         preset, cwd, role, model: models[role], forcedModel, selectModel,
         selectEffort: (...args) => pickEffortForRole(role, roleDefault, ...args),
         onModel: (selected) => { models[role] = selected; },
         rolePrompt, task, prevContext: context, metrics, renderer: makeRenderer(role), mcpServer: integrations.mcpServer,
         rtk: integrations.rtk, confirmRtk,
-        skillsPrompt,
+        skillsPrompt, requiredSkills,
         // O que o builder alterar é o escopo da entrega; o resto do worktree não é commitado.
         onChange: role === "builder" ? (file) => { if (!delivery.files.includes(file)) delivery.files.push(file); } : undefined,
         reportMcp: (status) => {
@@ -657,7 +673,16 @@ async function main() {
         },
       });
       checkpoint();
-      if (result.stopReason !== "cancelled") return result;
+      if (result.stopReason !== "cancelled") {
+        const missing = review.unappliedSkills(result.output, requiredSkills);
+        if (!missing.length) {
+          for (const { id } of requiredSkills) bump(metrics.phase(role).skills, id);
+          return result;
+        }
+        // Bloqueio ou veredito negativo têm prioridade: a skill é cobrada na próxima rodada.
+        if (phaseProblem(result, { requireVerdict: role === "reviewer" })) return result;
+        return { ...result, error: `O ${role} não aplicou as skills aprovadas: ${missing.join(", ")}.` };
+      }
       statuses[role] = "waiting";
       checkpoint();
       publish();

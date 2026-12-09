@@ -15,7 +15,7 @@ Acionamento:
 
 O que roda (determinístico, sem LLM):
   - Python: ruff check, ruff format --check, pyright/pylance, bandit, semgrep (se instalado)
-  - TypeScript/JS: tsc --noEmit, eslint/biome, tsc diagnostic (skills/typescript-expert/scripts/ts_diagnostic.py)
+  - TypeScript/JS: tsc --noEmit, eslint/biome
   - Genérico: secrets scan (gitleaks-like regex), tamanho/complexidade
   - Auto-fix opcional quando seguro (ruff --fix, biome --fix)
 
@@ -323,10 +323,7 @@ def check_js_ts(file: Path, report: GuardReport, auto_fix: bool = False):
 
     # tsc diagnostic via projeto (quando file é TS)
     if file.suffix in (".ts", ".tsx"):
-        # usa script existente do skill typescript-expert se disponível
-        diag = Path("skills/typescript-expert/scripts/ts_diagnostic.py")
-        alt = Path("hooks/ts_diagnostic.py")
-        # fallback: roda tsc --noEmit no projeto (rápido)
+        # roda tsc --noEmit no projeto (rápido)
         if Path("tsconfig.json").exists():
             report.tools_executed.append("tsc --noEmit")
             code, out, err = run(["npx", "tsc", "--noEmit", "--pretty", "false"], timeout=60)
