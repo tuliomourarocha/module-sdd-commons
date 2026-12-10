@@ -70,6 +70,12 @@ sessão. O histórico recente fica em memória e pode ser exportado pela página
    locais e sugestões do skills.sh. As sugestões escolhidas passam pela auditoria
    pública antes da instalação. O feedback do plano segue para o builder.
 
+O TMR atualiza `.planning/STATE.md` com a issue, o estado das fases e o próximo
+passo. `.planning/HANDOFF.md` registra uma síntese curta para a passagem de contexto,
+incluindo arquivos da entrega e bloqueios. Uma nova execução da mesma issue pode
+reaproveitar essa síntese, inclusive depois de fechar o console. A retomada da sessão
+com as saídas completas e as aprovações depende do servidor TMR continuar aberto.
+
 Cada sessão mostra a issue, etapas e métricas informadas pelo ACP. O quadro
 **Skills e hooks** registra a atividade observada durante a execução. A aba
 Logs mostra os comandos e permite pausar a atualização, filtrar por

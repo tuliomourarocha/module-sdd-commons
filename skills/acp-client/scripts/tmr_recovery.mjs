@@ -42,7 +42,7 @@ export async function settleStage({ run, recover, wait, onBlocked, resumeContext
     try { result = await run(previous); } catch (error) { result = { error: error?.message || String(error) }; }
     if (!result?.error) return result;
     previous = result.error;
-    onBlocked(previous);
+    onBlocked(previous, result);
     let ready = false;
     while (attempts < 2) {
       attempts++;
@@ -54,7 +54,7 @@ export async function settleStage({ run, recover, wait, onBlocked, resumeContext
       if (repair?.notes) previous += `\n\n${repair.notes}`;
       ready = !!repair?.ready;
       if (ready) break;
-      onBlocked(previous);
+      onBlocked(previous, result);
       break;
     }
     if (ready) continue;

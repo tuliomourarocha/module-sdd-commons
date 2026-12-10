@@ -79,9 +79,9 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
 
-def run(cmd: list[str], cwd: Path | None = None, timeout: int = 60) -> tuple[int, str, str]:
+def run(cmd: list[str], cwd: Path | None = None, timeout: int = 60, *, input_text: str | None = None) -> tuple[int, str, str]:
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd, input=input_text)
         return p.returncode, p.stdout, p.stderr
     except FileNotFoundError:
         return 127, "", f"command not found: {cmd[0]}"
@@ -116,9 +116,10 @@ UNMERGED = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 
 # ── Escopo do processo — só os arquivos que a squad alterou entram na entrega ──
 # `scope=None`: escopo não informado (comportamento amplo). Lista (mesmo vazia): só ela.
-def changed_files(repo: Path) -> list[tuple[str, str]]:
-    """(status XY, caminho relativo à raiz do repo) de tudo que está pendente."""
-    code, out, err = run(["git", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], cwd=repo)
+def changed_files(repo: Path, *, delivery: bool = False) -> list[tuple[str, str]]:
+    """(status XY, caminho relativo à raiz do repo) dos arquivos pendentes."""
+    paths = ["--", *DELIVERY_PATHS] if delivery else []
+    code, out, err = run(["git", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", *paths], cwd=repo)
     if code != 0:
         raise RuntimeError(f"git status falhou: {err}")
     return [(entry[:2], entry[3:]) for entry in out.split("\0") if entry]
@@ -249,7 +250,7 @@ def git_operation_pending(repo: Path) -> bool:
 
 
 def save_delivery_stash(repo: Path, branch: str) -> str:
-    git_checked(repo, "stash", "push", "--include-untracked", "-m", f"sdd-acp: {branch}")
+    git_checked(repo, "stash", "push", "--include-untracked", "-m", f"sdd-acp: {branch}", "--", *DELIVERY_PATHS)
     stash = git_checked(repo, "rev-parse", "--verify", "refs/stash")
     print(f"SDD_DELIVERY_STASH {stash}", flush=True)
     print(f"ℹ️ Alterações pendentes preservadas no stash {stash[:12]}.")
@@ -258,7 +259,7 @@ def save_delivery_stash(repo: Path, branch: str) -> str:
 
 def restore_delivery_stash(repo: Path, stash: str, scope: list[str] | None) -> None:
     code, out, err = run(["git", "stash", "apply", "--index", stash], cwd=repo, timeout=90)
-    if code != 0 and not changed_files(repo):
+    if code != 0 and not changed_files(repo, delivery=True):
         # O patch do índice pode divergir da base. A aplicação em três vias
         # preserva o conteúdo; o stash guarda o índice original para recuperação.
         code, out, err = run(["git", "stash", "apply", stash], cwd=repo, timeout=90)
@@ -308,7 +309,7 @@ def prepare_delivery_branch(repo: Path, base: str, commit_msg: str, start: str, 
         if commits and git_checked(repo, "rev-list", "--merges", "HEAD", "--not", start, origin):
             raise RuntimeError("O ciclo contém um merge commit exclusivo. Incorpore as alterações da entrega em commits lineares para retomar.")
         switch = ["switch", "--no-overwrite-ignore", "--no-track", "-c", name, origin]
-    pending = changed_files(repo)
+    pending = changed_files(repo, delivery=True)
     if commits and pending and not stash:
         stash = save_delivery_stash(repo, name)
     if switch:
@@ -465,6 +466,14 @@ def load_context(context_file: str | None) -> dict[str, Any]:
     except:
         return {}
 
+TMR_CHECKPOINT_RE = re.compile(r"^<!-- TMR_CHECKPOINT:START -->\r?\n.*?^<!-- TMR_CHECKPOINT:END -->\r?$", re.MULTILINE | re.DOTALL)
+
+def write_planning_report(path: Path, report: str) -> None:
+    checkpoint = TMR_CHECKPOINT_RE.search(read_text(path))
+    if checkpoint:
+        report = f"{report.rstrip()}\n\n{checkpoint.group().rstrip()}\n"
+    path.write_text(report, encoding="utf-8")
+
 def strip_marker_blocks(text: str) -> str:
     """Remove todos os blocos de marcadores de hooks (CI/GITHUB/ORCHESTRATOR, incl. SUPERVISOR legado) de um texto."""
     for start, end in (
@@ -503,13 +512,13 @@ def generate_handoff(repo: Path, git_info: dict[str, Any], context: dict[str, An
         state_cand = repo / ".planning" / "STATE.md"
         base_txt = ""
         if handoff_cand.exists():
-            txt = strip_marker_blocks(read_text(handoff_cand))
+            txt = TMR_CHECKPOINT_RE.sub("", strip_marker_blocks(read_text(handoff_cand)))
             if "## O que foi feito" in txt:
                 base_txt = txt.split("## O que foi feito", 1)[1].split("\n## ", 1)[0]
             else:
                 base_txt = txt
         elif state_cand.exists():
-            base_txt = strip_marker_blocks(read_text(state_cand))
+            base_txt = TMR_CHECKPOINT_RE.sub("", strip_marker_blocks(read_text(state_cand)))
         summary = "\n".join(
             l for l in base_txt.splitlines()
             if not l.startswith("# HANDOFF — ") and not l.startswith("# STATE — ") and not l.startswith("_Gerado por `hooks/shipper.py`")
@@ -707,7 +716,14 @@ def delivery_head(repo: Path, start: str, branch: str, base: str, scope: list[st
         code, pending, err = run(["git", "status", "--porcelain", "--untracked-files=all", "--", *specs], cwd=repo)
     if code != 0 or pending.strip():
         raise RuntimeError(f"arquivos da entrega pendentes após o commit: {err or pending}")
-    code, diff, err = run(["git", "log", "-1", "--format=%H", "HEAD", "--not", start, f"refs/remotes/origin/{base}", "--", *DELIVERY_PATHS], cwd=repo)
+    base_ref = f"refs/remotes/origin/{base}"
+    checkpoints = scope_specs([".planning/STATE.md", ".planning/HANDOFF.md"])
+    code, memory_commit, err = run(["git", "log", "-1", "--full-history", "--format=%h", "HEAD", "--not", base_ref, "--", *checkpoints], cwd=repo)
+    if code != 0:
+        raise RuntimeError(f"não foi possível verificar os arquivos de memória nos commits de saída: {err}")
+    if memory_commit.strip():
+        raise RuntimeError(f"o commit {memory_commit.strip()} inclui STATE.md ou HANDOFF.md. Retire os arquivos de memória dos commits de saída antes de publicar.")
+    code, diff, err = run(["git", "log", "-1", "--format=%H", "HEAD", "--not", start, base_ref, "--", *DELIVERY_PATHS], cwd=repo)
     if code != 0 or not diff.strip():
         raise RuntimeError(f"nenhum commit da entrega desde o início do ciclo: {err}".strip())
     code, head, err = run(["git", "rev-parse", "--verify", "HEAD"], cwd=repo)
@@ -722,7 +738,7 @@ def verify_push(repo: Path, branch: str, head: str) -> None:
     if code != 0 or remote.strip() != f"{head}\t{ref}":
         raise RuntimeError(f"origin não confirmou {head} em {ref}: {err}".strip())
 
-def do_gh_pr(repo: Path, title: str, body_file: Path, branch: str, base: str, dry_run: bool,
+def do_gh_pr(repo: Path, title: str, body: str, branch: str, base: str, dry_run: bool,
              *, head: str = "") -> tuple[bool, str, str | None]:
     """PR de `<branch>` para `<base>` (develop) — explícito em --base/--head, nunca depende do default."""
     if dry_run:
@@ -746,7 +762,8 @@ def do_gh_pr(repo: Path, title: str, body_file: Path, branch: str, base: str, dr
                     else f"PR existente {existing['url']} — base continua `{existing['baseRefName']}` ({(err_e or '').strip()[:120]})"
                 return code_e == 0, note, existing["url"] if code_e == 0 else None
             return True, f"PR já existe: {existing['url']}", existing["url"]
-    code2, out2, err2 = run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", title, "--body-file", str(body_file)], cwd=repo)
+    code2, out2, err2 = run(["gh", "pr", "create", "--base", base, "--head", branch, "--title", title, "--body-file", "-"],
+                           cwd=repo, input_text=body)
     if code2 == 0:
         url = out2.strip()
         return True, url, url
@@ -1248,10 +1265,9 @@ def main():
     # 3. Gera HANDOFF e STATE (sempre, mesmo se git falhou)
     handoff_md = generate_handoff(repo, git_info, context, args, branch_prep)
     state_pr_url = None  # será preenchido após PR
-    # escreve HANDOFF temporário para usar como body do PR
     try:
         handoff_path.parent.mkdir(parents=True, exist_ok=True)
-        handoff_path.write_text(handoff_md, encoding="utf-8")
+        write_planning_report(handoff_path, handoff_md)
         print(f"✅ HANDOFF.md: {handoff_path} ({len(handoff_md)} chars)")
     except Exception as e:
         print(f"❌ Falha ao escrever HANDOFF.md: {e}", file=sys.stderr)
@@ -1263,7 +1279,7 @@ def main():
         print(f"⛔ PR: {pr_out}")
     else:
         pr_title = args.pr_title.strip() or commit_msg.split("\n")[0][:80]
-        pr_ok, pr_out, pr_url = do_gh_pr(repo, pr_title, handoff_path, git_info.get("branch", pr_base), pr_base,
+        pr_ok, pr_out, pr_url = do_gh_pr(repo, pr_title, handoff_md, git_info.get("branch", pr_base), pr_base,
                                          args.dry_run, head=head if delivery else "")
         print(f"{'✅' if pr_ok else '⚠️'} PR ({pr_base} ← {git_info.get('branch', pr_base)}): {pr_out}")
     if pr_url:
@@ -1310,7 +1326,7 @@ def main():
     state_md = generate_state(repo, git_info, context, args, state_pr_url, github, branch_prep, gate)
     try:
         state_path.parent.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(state_md, encoding="utf-8")
+        write_planning_report(state_path, state_md)
         print(f"✅ STATE.md: {state_path} ({len(state_md)} chars)")
     except Exception as e:
         print(f"❌ Falha ao escrever STATE.md: {e}", file=sys.stderr)

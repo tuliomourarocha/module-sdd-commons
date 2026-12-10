@@ -59,12 +59,20 @@ test("mantém o gate do shipper interativo quando os hooks e o diagnóstico falh
   worker.send({ type: "resume", data: {
     issue: { number: 1, url: "https://github.com/example/project/issues/1", title: "Entregar", body: "" },
     harness: "opencode", semanticContext: "", statuses: { planner: "completed", builder: "completed", reviewer: "completed" },
+    outputs: { planner: "=== PLAN ===\nDetalhe do plano em memória\n\nHANDOFF: Usar contrato existente" },
   } });
   const { prompt: gate } = await answer((await resume).prompt, true);
   assert.match(gate.title, /Executar os hooks/);
   const { prompt: blocked } = await answer(gate, true);
   assert.match(blocked.title, /Retomar etapa.*shipper/);
   assert.match(blocked.hint, /destino de push/);
+  const planning = path.join(cwd, ".planning");
+  const readPlanning = (name) => readFile(path.join(planning, name), "utf8");
+  assert.match(await readPlanning("STATE.md"), /shipper/i);
+  const handoff = await readPlanning("HANDOFF.md");
+  assert.match(handoff, /destino de push/);
+  assert.match(handoff, /Usar contrato existente/);
+  assert.doesNotMatch(handoff, /Detalhe do plano em memória/);
   await assert.rejects(readFile(attempts), { code: "ENOENT" });
   const { prompt: guide } = await answer(blocked, blocked.options.indexOf("Conversar com o shipper sobre a falha"));
   const { prompt: retry } = await answer(guide, "Confira a configuração da origin");
@@ -74,6 +82,7 @@ test("mantém o gate do shipper interativo quando os hooks e o diagnóstico falh
   assert.match(blockedAgain.hint, /destino de push/);
   const end = await answer(blockedAgain, blockedAgain.options.indexOf("Pausar e retomar depois"), "finish");
   assert.equal(end.status, "blocked");
+  assert.match(await readPlanning("STATE.md"), /shipper: blocked/);
 });
 
 test("devolve a decisão de shell no formato ACP e prioriza a aprovação única", () => {

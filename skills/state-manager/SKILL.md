@@ -15,9 +15,8 @@ Protocolo padronizado de estado e handoff entre agentes.
 
 ```
 .planning/  — persistência em disco APENAS:
-├── STATE.md          # Estado atual da execução (escrito APENAS pelo shipper) — DISCO
-├── HANDOFF.md        # Último handoff (sobrescrito APENAS pelo shipper) — DISCO
-├── CI_REPORT.md      # CI watch hook — DISCO
+├── STATE.md          # Índice das fases, status e próximos passos
+├── HANDOFF.md        # Síntese da passagem de contexto e relatórios dos hooks
 └── (nenhum outro arquivo deve existir em disco — especialmente SUMMARY/REVIEW/VALIDATION são PROIBIDOS)
 
 Memória (via task() → harness injeta como context:, nunca em disco):
@@ -32,7 +31,7 @@ Memória (via task() → harness injeta como context:, nunca em disco):
     └── deployment.md
 ```
 
-> **Restrição obrigatória — Anti-loop:** Apenas `STATE.md`/`HANDOFF.md` (+ `CI_REPORT.md`) persistem. `PRD.md`, `PLAN.md` e `arch/*` são **em memória** (retornados via `task()` ao `harness`); builder retorna **resumo** e reviewer retorna **parecer** em memória (nunca `SUMMARY.md`/`REVIEW.md`). `permission: .planning/** deny` para `planner|builder|reviewer`; `shipper`/hook só `allow` para `STATE.md`/`HANDOFF.md`. `VALIDATION.md`/`SUMMARY.md`/`REVIEW.md` são **PROIBIDOS** e bloqueados com `HIGH` (checker → hook guard_rails). Proibido criar esses arquivos em disco.
+> **Restrição obrigatória — Anti-loop:** `STATE.md` e `HANDOFF.md` são os arquivos de memória persistente. O CI registra seu relatório por marcadores nesses arquivos. `PRD.md`, `PLAN.md`, arquitetura, resumo completo e parecer completo passam em memória. `permission: .planning/** deny` para `planner|builder|reviewer`. O hook de guard rails bloqueia a criação de arquivos de planejamento avulsos, como `SUMMARY.md`, `REVIEW.md`, `VALIDATION.md` e `CI_REPORT.md`.
 
 ## Protocolo
 
@@ -59,6 +58,13 @@ Memória (via task() → harness injeta como context:, nunca em disco):
 2. Macros retornam artefatos **em memória**; `harness` consolida e injeta no próximo macro — **sem** escrita intermediária em disco.
 3. Só `shipper` escreve `STATE.md`/`HANDOFF.md` final; `harness` nunca escreve direto (`edit: deny`) — delega ao `shipper`.
 4. Se `permission: deny` bloquear `write` em `.planning/PRD.md` etc., o macro deve retornar em memória em vez de tentar `bash` alternativo.
+
+### Nas transições de gate (TMR)
+
+O orquestrador atualiza `STATE.md` e `HANDOFF.md` durante o ciclo. Os macros
+retornam uma síntese curta na linha `HANDOFF:` junto com a saída da fase. Em uma
+nova execução, o orquestrador pode injetar a memória dos dois arquivos para a mesma
+issue. As aprovações da sessão atual seguem os gates do console.
 
 ## Template: STATE.md
 
@@ -119,8 +125,8 @@ Memória (via task() → harness injeta como context:, nunca em disco):
 
 ## Rules — Memória e Anti-loop
 
-1. **HANDOFF.md é sempre sobrescrito** (overwrite) — apenas o último handoff importa; escrito **apenas** pelo `shipper`.
-2. **STATE.md é atualizado apenas pelo `shipper`** no Gate 4 com `flow`, `gate`, `artifacts status` (em memória vs disco), `next step`.
+1. **HANDOFF.md** registra a última síntese da execução. O orquestrador TMR e os hooks mantêm seus próprios blocos.
+2. **STATE.md** registra o fluxo, o estado das fases e o próximo passo.
 3. Se `STATE.md` não existir, o agente assume primeiro acesso e continua normalmente (harness injeta `context:` vazio).
 4. **Persistência proibida fora de `STATE`/`HANDOFF`:** `PRD.md`, `PLAN.md` e `arch/*` **NUNCA** vão para `.planning/` em disco — são em memória (`permission: .planning/** deny` para `planner|builder|reviewer`); resumo/parecer também são **em memória** (nunca `SUMMARY.md`/`REVIEW.md`). `VALIDATION.md`/`SUMMARY.md`/`REVIEW.md` são **PROIBIDOS** e bloqueados com `HIGH`.
 5. **Injeção única e reaproveitamento:** `harness` lê `STATE`/`HANDOFF` **uma vez** e injeta via `context:`; macros **NÃO** releem `.planning/*.md` em disco se já injetado — usam `context:`. Isso evita loop de verificação (revalidação infinita) e garante reaproveitamento.

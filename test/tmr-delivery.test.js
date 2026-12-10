@@ -1,14 +1,50 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { deliveryStart, runDelivery } from "../skills/acp-client/scripts/tmr_delivery.mjs";
+import { readPlanningContext, writePlanningCheckpoint } from "../skills/acp-client/scripts/tmr_planning.mjs";
 import { changesRequested, fixerFor, needsCodegraphExploration, phaseProblem, settleStage } from "../skills/acp-client/scripts/tmr_recovery.mjs";
 
 const hook = fileURLToPath(new URL("../hooks/shipper.py", import.meta.url));
+
+test("a memória do TMR só reaproveita um par consistente da mesma issue", async (t) => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "sdd-planning-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const planning = path.join(cwd, ".planning");
+  const stateFile = path.join(planning, "STATE.md");
+  const handoffFile = path.join(planning, "HANDOFF.md");
+  const issue = { number: 1, url: "https://github.com/example/project/issues/1", title: "Entregar" };
+  const report = "<!-- CI_REPORT:START -->\nRelatório anterior do CI\n<!-- CI_REPORT:END -->";
+  const base = {
+    issue, statuses: { planner: "completed", builder: "queued", reviewer: "queued", shipper: "queued" },
+    handoffs: { planner: "Manter a API compatível" }, files: [],
+  };
+  await mkdir(planning);
+  await writeFile(handoffFile, `# Handoff\n\n${report}\n`);
+  writePlanningCheckpoint(cwd, base);
+  assert.match(readPlanningContext(cwd, issue.url), /Manter a API compatível/);
+  assert.equal(readPlanningContext(cwd, "https://github.com/example/other/issues/1"), "");
+
+  const olderState = await readFile(stateFile, "utf8");
+  writePlanningCheckpoint(cwd, {
+    ...base, handoffs: { ...base.handoffs, builder: "Alterou o contrato de leitura" }, files: ["src/api.js"],
+    statuses: { ...base.statuses, builder: "completed" },
+  });
+  const context = readPlanningContext(cwd, issue.url);
+  assert.match(context, /Alterou o contrato de leitura/);
+  assert.match(context, /src\/api\.js/);
+  assert.doesNotMatch(context, /Relatório anterior do CI/);
+  const handoff = await readFile(handoffFile, "utf8");
+  assert.ok(handoff.includes(report));
+  assert.equal(handoff.match(/<!-- TMR_CHECKPOINT:START -->/g)?.length, 1);
+  assert.deepEqual((await readdir(planning)).sort(), ["HANDOFF.md", "STATE.md"]);
+  await writeFile(stateFile, olderState);
+  assert.equal(readPlanningContext(cwd, issue.url), "");
+});
 
 test("o gate do ACP rejeita o hook que saiu com zero sem comprovar commit e push", async (t) => {
   const cwd = await mkdtemp(path.join(tmpdir(), "sdd-acp-gate-"));
@@ -18,13 +54,16 @@ test("o gate do ACP rejeita o hook que saiu com zero sem comprovar commit e push
   git("-c", "user.name=Tester", "-c", "user.email=tester@example.com", "commit", "--allow-empty", "-m", "initial");
   git("remote", "add", "origin", "git@github.com:example/project.git");
   await mkdir(path.join(cwd, "hooks"));
-  await writeFile(path.join(cwd, "hooks", "shipper.py"), 'print("Nada para enviar")\n');
+  await writeFile(path.join(cwd, "hooks", "shipper.py"), 'import sys\nprint("Nada para enviar")\nprint(sys.stdin.read())\n');
   const result = await runDelivery({
     root: cwd, cwd, issue: { number: 1, title: "Teste", url: "https://github.com/example/project/issues/1" },
-    delivery: deliveryStart(cwd), outputs: {}, report: () => {}, checkpoint: () => {},
+    delivery: deliveryStart(cwd), outputs: { builder: "Detalhes da entrega.\n- **HANDOFF:** Contexto local" },
+    report: () => {}, checkpoint: () => {},
   });
   assert.equal(result.verified, undefined);
   assert.match(result.error, /código 0.*\nNada para enviar/);
+  assert.match(result.error, /Detalhes da entrega/);
+  assert.doesNotMatch(result.error, /Contexto local/);
 });
 
 test("a entrega preserva o commit após rejeição do push e confirma a branch em origin", { skip: process.platform === "win32", timeout: 15000 }, async (t) => {
@@ -131,6 +170,14 @@ esac
   assert.match(retry.stdout, /SDD_DELIVERY_VERIFIED/);
   assert.equal(git("ls-tree", "--name-only", "HEAD", "fix.txt", ".planning"), "fix.txt");
   assert.equal(git("rev-parse", "develop"), baseline);
+
+  await writeFile(path.join(cwd, "fix.txt"), "mudança com checkpoint staged\n");
+  git("add", "fix.txt", ".planning/STATE.md");
+  git("commit", "-m", "commit local misto");
+  const mixedCommit = ship(head, "--resume-branch", branch);
+  assert.equal(mixedCommit.status, 2, mixedCommit.stdout + mixedCommit.stderr);
+  assert.match(mixedCommit.stdout, /inclui STATE\.md ou HANDOFF\.md/);
+  assert.equal(git("ls-remote", "origin", `refs/heads/${branch}`), `${head}\trefs/heads/${branch}`);
 });
 
 test("cria uma branch da develop atual, reaplica o commit da issue e preserva o arquivo local conflitante", { skip: process.platform === "win32", timeout: 15000 }, async (t) => {
@@ -166,6 +213,10 @@ test("cria uma branch da develop atual, reaplica o commit da issue e preserva o 
   const original = git("rev-parse", "HEAD");
   await writeFile(path.join(cwd, "local.txt"), "alteração local de outro trabalho\n");
   await writeFile(path.join(cwd, "pendente.txt"), "mudança adicional da issue\n");
+  await mkdir(path.join(cwd, ".planning"));
+  const checkpoint = "<!-- TMR_CHECKPOINT:START -->\nContexto local da issue\n<!-- TMR_CHECKPOINT:END -->";
+  for (const name of ["STATE.md", "HANDOFF.md"]) await writeFile(path.join(cwd, ".planning", name), `${checkpoint}\n`);
+  const prBody = path.join(dir, "pr-body.md");
   await writeFile(path.join(bin, "gh"), `#!/bin/sh
 case "$1 $2" in
   "auth status") exit 0 ;;
@@ -175,7 +226,10 @@ case "$1 $2" in
     else
       echo '{"number":42,"url":"https://github.com/example/project/pull/42","baseRefName":"develop","state":"MERGED","headRefOid":"${original}"}'
     fi ;;
-  "pr create") echo "https://github.com/example/project/pull/1" ;;
+  "pr create")
+    test "$9" = "--body-file" && test "\${10}" = "-" || exit 2
+    cat > "$PR_BODY_FIXTURE"
+    echo "https://github.com/example/project/pull/1" ;;
   "pr checks")
     test "$3" = 1 || exit 2
     if test ! -f "$CI_FIXTURE"; then
@@ -192,7 +246,7 @@ esac
     "--delivery-from", baseline, "--files", "app.txt", "pendente.txt"], {
     cwd, encoding: "utf8", timeout: 10000,
     env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, SDD_GITHUB_PROJECT: "",
-      PYTHONDONTWRITEBYTECODE: "1", CI_WATCH_INTERVAL: "1", CI_WATCH_TIMEOUT: "5", CI_FIXTURE: path.join(dir, "checks") },
+      PYTHONDONTWRITEBYTECODE: "1", CI_WATCH_INTERVAL: "1", CI_WATCH_TIMEOUT: "5", CI_FIXTURE: path.join(dir, "checks"), PR_BODY_FIXTURE: prBody },
   });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /Arquivos fora da entrega ficaram no stash/);
@@ -204,7 +258,12 @@ esac
   assert.equal(git("rev-parse", "feat/legado"), original);
   assert.equal(git("diff", "--name-only", upstream, "HEAD"), "app.txt\npendente.txt");
   assert.equal(git("show", "stash@{0}:local.txt"), "alteração local de outro trabalho");
+  assert.equal(git("ls-tree", "--name-only", "stash@{0}^3", ".planning"), "");
   assert.equal(await readFile(path.join(cwd, "local.txt"), "utf8"), "atualizado em develop\n");
+  for (const name of ["STATE.md", "HANDOFF.md"]) assert.ok((await readFile(path.join(cwd, ".planning", name), "utf8")).includes(checkpoint));
+  const body = await readFile(prBody, "utf8");
+  assert.match(body, /## O que foi feito/);
+  assert.doesNotMatch(body, /TMR_CHECKPOINT|Contexto local da issue/);
 });
 
 test("repete a fase após o agente responsável devolver a correção", async () => {

@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { withoutAgentHandoffs } from "./tmr_planning.mjs";
 
 function git(cwd, args) {
   const result = spawnSync("git", args, { cwd, encoding: "utf8", timeout: 5000 });
@@ -66,7 +67,8 @@ export async function runDelivery({ root, cwd, issue, delivery, outputs, report,
   if (delivery.branch) args.push("--resume-branch", delivery.branch);
   if (delivery.stash) args.push("--resume-stash", delivery.stash);
   const exitCode = await runHook(path.join(root, "hooks", "shipper.py"), args, {
-    plan: outputs.planner, summary: outputs.builder, review: outputs.reviewer, files: delivery.files,
+    plan: withoutAgentHandoffs(outputs.planner), summary: withoutAgentHandoffs(outputs.builder),
+    review: withoutAgentHandoffs(outputs.reviewer), files: delivery.files,
   }, { cwd, env, onLine });
   const details = lines.slice(-32).join("\n").slice(-8000);
   if (exitCode !== 0 || !verified || verified.branch !== current() || verified.commit !== git(cwd, ["rev-parse", "--verify", "HEAD"])) {

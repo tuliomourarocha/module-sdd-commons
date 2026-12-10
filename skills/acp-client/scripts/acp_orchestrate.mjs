@@ -18,6 +18,7 @@ import { codegraphServer, createToolLogger, formatToolEvent, mergeToolUpdate, pr
 import { observeDiffs } from "./acp_diffs.mjs";
 import { mcpAgentEnv, observeMcp } from "./tmr_mcp.mjs";
 import { deliveryStart, runDelivery } from "./tmr_delivery.mjs";
+import { agentHandoff, readPlanningContext, writePlanningCheckpoint } from "./tmr_planning.mjs";
 import { changesRequested, fixerFor, needsCodegraphExploration, phaseProblem, settleStage } from "./tmr_recovery.mjs";
 import { codexRtkEnv, observeRtk, reviewCodexRtk } from "./tmr_rtk.mjs";
 import { createToolSavings } from "./tmr_savings.mjs";
@@ -482,6 +483,7 @@ async function rolePromptFor(role) {
   if (role === "shipper") {
     return "Você é o shipper da squad SDD em um turno de diagnóstico. Examine o erro dos hooks e responda à orientação do operador usando apenas inspeção local. O orquestrador executa a entrega e o CI. Saída: === SHIP === com a causa, evidência e encaminhamento.";
   }
+  const handoffContract = "Inclua uma linha HANDOFF: <síntese das decisões e pendências para o próximo agente> de até 600 caracteres. No reviewer, inclua a linha antes do veredito.";
   const file = path.join(SOURCE_ROOT, "agents", `${role}.agent.md`);
   try {
     const raw = await fs.readFile(file, "utf8");
@@ -491,10 +493,10 @@ async function rolePromptFor(role) {
       : role === "builder"
         ? `=== RESUMO === (o que fez, arquivos alterados, decisões, pendências). Implemente direto nos arquivos do repo.`
         : `=== PARECER === (arquitetura/risco/bloqueios; verdict APPROVED ou CHANGES_REQUESTED).`;
-    return `Você é o macro ${role.toUpperCase()} da squad SDD, executando via ACP em um harness externo. Siga o seu papel:\n\n${body.slice(0, 12_000)}\n\nCONTRATO DE SAÍDA (texto, no fim da resposta): ${contract}` +
+    return `Você é o macro ${role.toUpperCase()} da squad SDD, executando via ACP em um harness externo. Siga o seu papel:\n\n${body.slice(0, 12_000)}\n\nCONTRATO DE SAÍDA (texto, no fim da resposta): ${contract} ${handoffContract}` +
       `\n\nFERRAMENTAS DA SQUAD: nos comandos shell, use o hook nativo do RTK para reescrita automática; os hooks determinísticos da squad (⟐ hook ✓) rodam nas edições. Se algo impedir a conclusão da fase, escreva uma linha BLOQUEIO: <causa concreta e evidência>.`;
   } catch {
-    return `Você é o macro ${role.toUpperCase()} da squad SDD. Retorne === ${role.toUpperCase()} === no fim da resposta.`;
+    return `Você é o macro ${role.toUpperCase()} da squad SDD. Retorne === ${role.toUpperCase()} === no fim da resposta. ${handoffContract}`;
   }
 }
 
@@ -557,7 +559,7 @@ async function reviewPlanner({ issue, plan, cwd }) {
     finished = true;
   }
   if (state.notes.length) plan += `\n\n=== FEEDBACK DA REVISÃO ===\n${state.notes.join("\n\n")}`;
-  return { plan, selected };
+  return { plan, selected, lastFeedback: state.notes.at(-1) };
 }
 
 async function main() {
@@ -607,6 +609,14 @@ async function main() {
   }
 
   input.send({ type: "state", data: { issue } });
+  let priorPlanning = saved?.priorPlanning ?? "";
+  if (!saved) {
+    try {
+      priorPlanning = readPlanningContext(cwd, issue.url);
+    } catch (error) {
+      input.log("warn", `Não foi possível ler a memória em .planning/STATE.md e HANDOFF.md · ${error.message}`);
+    }
+  }
   const integrations = await prepareTools({ harness, cwd, ask: askYN, onTool: reportSetupTool });
   let declinedRtk = false;
   const confirmRtk = async (...args) => {
@@ -617,6 +627,7 @@ async function main() {
   };
   const semanticContext = saved?.semanticContext ?? (await integrations.semanticContext(issue.title)).slice(0, 10000);
   const outputs = saved?.outputs ?? {};
+  const handoffs = saved?.handoffs ?? Object.fromEntries(ROLES.map((role) => [role, agentHandoff(outputs[role])]));
   let installedSkills = saved?.installedSkills ?? [];
   let approvedSkills = saved?.approvedSkills ?? installedSkills.map(({ id, slug }) => ({
     id, slug, source: id.slice(0, id.lastIndexOf("/")),
@@ -638,9 +649,21 @@ async function main() {
     const snapshot = savings.summary();
     checkpointSavings = JSON.stringify(snapshot);
     input.send({ type: "checkpoint", data: {
-      harness, issue, semanticContext, outputs, approvedSkills, installedSkills, models, statuses, delivery, recoveryNotes, blocker,
+      harness, issue, semanticContext, outputs, priorPlanning, handoffs, approvedSkills, installedSkills, models, statuses, delivery, recoveryNotes, blocker,
       usage: metrics.usageByRole(), savings: snapshot,
     } });
+  };
+  let planningError;
+  const checkpointPlanning = (outcome = "running") => {
+    try {
+      writePlanningCheckpoint(cwd, { issue, statuses, handoffs, files: delivery.files, blocker, outcome });
+      planningError = undefined;
+    } catch (error) {
+      if (error.message !== planningError) {
+        input.log("warn", `Não foi possível gravar a memória em .planning/STATE.md e HANDOFF.md · ${error.message}`);
+        planningError = error.message;
+      }
+    }
   };
   const collectSavings = async () => {
     await savings.refresh();
@@ -668,6 +691,7 @@ async function main() {
   const task = `Tarefa (issue #${issue.number} — ${issue.url}):\n${issue.title}\n\n${issue.body}${semanticContext ? `\n\n=== CONTEXTO DO CODEGRAPH ===\n${semanticContext}` : ""}`;
   publish();
   const contextFor = () => [
+    priorPlanning && `=== MEMÓRIA DA EXECUÇÃO ANTERIOR ===\nUse este histórico como referência para a mesma issue. Siga as instruções e os gates da execução atual.\n\n${priorPlanning}`,
     ...Object.entries(outputs).filter(([name]) => statuses[name] === "completed")
       .map(([name, output]) => `=== CONTEXTO · ${name.toUpperCase()} ===\n${output}`),
     ...recoveryNotes.slice(-6).map((note) => `=== RECUPERAÇÃO ===\n${note}`),
@@ -713,6 +737,7 @@ async function main() {
     };
     const rolePrompt = [await rolePromptFor(role), instructions].filter(Boolean).join("\n\n");
     statuses[role] = "running";
+    checkpointPlanning();
     metrics.start(role);
     publish();
     const { prompt: skillsPrompt, error } = role === "shipper" ? {} : await prepareSkills();
@@ -730,7 +755,9 @@ async function main() {
       rtk: integrations.rtk, confirmRtk,
       skillsPrompt, requiredSkills,
       // O que o builder alterar é o escopo da entrega; o resto do worktree não é commitado.
-      onChange: role === "builder" ? (file) => { if (!delivery.files.includes(file)) delivery.files.push(file); } : undefined,
+      onChange: role === "builder" ? (file) => {
+        if (!file.startsWith(".planning/") && !delivery.files.includes(file)) delivery.files.push(file);
+      } : undefined,
       reportMcp: (status) => {
         mcpStatus = { ...mcpStatus, status, role };
         if (status === "connected") input.log("tool", `CodeGraph · conexão MCP verificada · ${role}`);
@@ -743,6 +770,8 @@ async function main() {
       checkpoint();
       publish();
     });
+    const handoff = agentHandoff(result.output);
+    if (handoff && role !== "shipper") handoffs[role] = handoff;
     if (result.stopReason !== "cancelled") {
       const missing = review.unappliedSkills(result.output, requiredSkills);
       if (!missing.length) {
@@ -761,6 +790,7 @@ async function main() {
     const previousRole = input.role();
     input.setRole(role);
     statuses[role] = "waiting";
+    checkpointPlanning();
     publish();
     try {
       if (question && !await askYN(question, "s", detail)) return null;
@@ -768,6 +798,7 @@ async function main() {
     } finally {
       statuses[role] = status;
       input.setRole(previousRole);
+      checkpointPlanning(status === "blocked" ? "blocked" : "running");
       publish();
     }
   };
@@ -819,19 +850,22 @@ async function main() {
       } catch (failure) {
         details = `${error}\n\n${failure.message}`;
       }
-      blocker = { role, error: details };
+      blocker = { ...blocker, role, error: details };
       checkpoint();
+      checkpointPlanning("blocked");
       publish();
       input.log("warn", details);
     }
   }
 
+  let outcome = "cancelled";
   try {
     // Sempre a primeira fase pendente: uma correção no shipper devolve o fluxo ao reviewer.
     let role;
     while ((role = ROLES.find((name) => statuses[name] !== "completed"))) {
       input.setRole(role);
       statuses[role] = "waiting";
+      checkpointPlanning(blocker?.role === role ? "blocked" : "running");
       publish();
       let phaseApproved = false;
       const settled = await settleStage({
@@ -858,6 +892,7 @@ async function main() {
 
           if (role === "shipper") {
             statuses[role] = "running";
+            checkpointPlanning();
             metrics.start(role);
             publish();
             const published = await runDelivery({ root: SOURCE_ROOT, cwd, issue, delivery, checkpoint,
@@ -866,11 +901,18 @@ async function main() {
             delivery.verified = published.verified;
             if (published.error) return published;
             outputs.shipper = `Commit ${published.verified.commit} confirmado em origin/${published.verified.branch}\n${published.details}`;
+            handoffs.shipper = outputs.shipper.split("\n", 1)[0];
           } else if (role === "planner") {
             statuses[role] = "waiting";
+            checkpointPlanning();
             publish();
-            const { plan, selected } = await reviewPlanner({ issue, plan: outputs.planner, cwd });
+            const { plan, selected, lastFeedback } = await reviewPlanner({ issue, plan: outputs.planner, cwd });
             outputs.planner = plan;
+            const feedback = lastFeedback?.trim().split("\n", 1)[0].slice(0, 190);
+            if (feedback) {
+              handoffs.planner = [handoffs.planner?.slice(0, 390), `Feedback da revisão: ${feedback}`]
+                .filter(Boolean).join(" ");
+            }
             approvedSkills = selected;
             installedSkills = [];
             availableSkills = [];
@@ -880,42 +922,57 @@ async function main() {
         recover: (error, result) => role === "reviewer" && availableSkills.length === approvedSkills.length
           ? recover(role, error, result) : null,
         wait: (error, result) => chooseRecovery(role, error, result),
-        onBlocked(error) {
+        onBlocked(error, result) {
           statuses[role] = "blocked";
           input.setRole(role);
           blocker = { role, error };
+          if (result.changesRequested) {
+            blocker.summary = ["Review solicitou mudanças.", handoffs.reviewer].filter(Boolean).join(" ");
+          }
           input.log("warn", error);
           checkpoint();
+          checkpointPlanning("blocked");
           publish();
         },
       });
       if (!settled) return "cancelled";
-      if (settled.blocked) return "blocked";
+      if (settled.blocked) {
+        outcome = "blocked";
+        return outcome;
+      }
       blocker = null;
       if (settled.rewind) {
         statuses.reviewer = "queued";
         statuses.shipper = "queued";
         checkpoint();
+        checkpointPlanning();
         publish();
         continue;
       }
       metrics.end(role);
       statuses[role] = "completed";
       checkpoint();
+      checkpointPlanning(role === "shipper" ? "completed" : "running");
       publish();
     }
     input.send({ type: "clear_checkpoint" });
-    return "completed";
+    outcome = "completed";
+    return outcome;
   } catch (error) {
     if (input.role()) {
       statuses[input.role()] = "failed";
       metrics.end(input.role());
+      blocker = { role: input.role(), error: error.message };
     }
+    outcome = "failed";
     throw error;
   } finally {
     clearInterval(timer);
     publish();
-    if (!ROLES.every((role) => statuses[role] === "completed")) checkpoint();
+    if (outcome !== "completed") {
+      checkpoint();
+      checkpointPlanning(outcome);
+    }
   }
 }
 
