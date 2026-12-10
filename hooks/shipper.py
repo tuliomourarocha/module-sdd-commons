@@ -935,6 +935,8 @@ def gh_project_set_status(repo: Path, project_ref: str, issue_url: str, want: st
             return False, f"Project `{ref}` não encontrado: {err or 'resposta inválida'}"
     else:
         ok_l, projects, err = gh_json(repo, ["project", "list", "--owner", own, "--format", "json"], timeout=30)
+        if isinstance(projects, dict):
+            projects = projects.get("projects")
         if not ok_l or not isinstance(projects, list):
             return False, f"gh project list falhou: {err or 'resposta inválida'}"
         proj = next((p for p in projects if isinstance(p, dict) and str(p.get("title", "")).strip().lower() == ref.lower()), None)
@@ -1355,6 +1357,8 @@ def main():
             status = "critical"
         if gh_status == "failed" and status == "success":
             status = "warn"  # Issue falhou — visível como warn (fallback requerido), crítico só com --fail-on-issue
+        if delivery and gate == "blocked":
+            status = "critical"
         entry = {
             "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "hook": "shipper",

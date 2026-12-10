@@ -102,7 +102,16 @@ case "$1 $2" in
     fi
     echo '[{"name":"tests","bucket":"pass"}]' ;;
   "run list") printf '[{"name":"tests","status":"completed","conclusion":"success","headSha":"%s"}]\\n' '${baseline}' ;;
-  "issue view") echo '{"number":1,"title":"Entregar","state":"CLOSED"}' ;;
+  "issue view") echo '{"number":1,"title":"Entregar","state":"CLOSED","url":"https://github.com/example/project/issues/1"}' ;;
+  "project list") echo '{"projects":[{"id":"project-id","number":7,"title":"Quadro da squad"}],"totalCount":1}' ;;
+  "project item-list") echo '{"items":[{"id":"issue-item","content":{"url":"https://github.com/example/project/issues/1"}}]}' ;;
+  "project field-list") echo '{"fields":[{"id":"status-field","name":"Status","options":[{"id":"done-option","name":"Done"}]}]}' ;;
+  "project item-edit")
+    if test -f .git/fail-project; then
+      echo 'fixture-project-update-failed' >&2
+      exit 1
+    fi
+    test "$*" = 'project item-edit --id issue-item --project-id project-id --field-id status-field --single-select-option-id done-option' ;;
   *) exit 2 ;;
 esac
 `, { mode: 0o700 });
@@ -161,15 +170,27 @@ esac
   assert.match(await readFile(path.join(planning, "HANDOFF.md"), "utf8"), /CI_REPORT:START/);
   await rm(waitCI);
   git("switch", "develop");
-  const retry = ship(baseline, "--resume-branch", branch);
+  const retry = ship(baseline, "--resume-branch", branch, "--project", "Quadro da squad");
   assert.equal(retry.status, 0, retry.stdout + retry.stderr);
   const head = git("rev-parse", "HEAD");
   assert.equal(head, published);
   assert.equal(git("rev-parse", "HEAD^"), firstCommit);
   assert.equal(git("ls-remote", "origin", `refs/heads/${branch}`), `${head}\trefs/heads/${branch}`);
   assert.match(retry.stdout, /SDD_DELIVERY_VERIFIED/);
+  assert.match(retry.stdout, /Project `Quadro da squad` → Status `Done`/);
+  assert.match(retry.stdout, /hook ✓ shipper — success/);
+  assert.match(await readFile(path.join(planning, "STATE.md"), "utf8"), /Gate:\*\* `done`/);
   assert.equal(git("ls-tree", "--name-only", "HEAD", "fix.txt", ".planning"), "fix.txt");
   assert.equal(git("rev-parse", "develop"), baseline);
+
+  const failProject = path.join(cwd, ".git", "fail-project");
+  await writeFile(failProject, "");
+  const rejectedProject = ship(baseline, "--resume-branch", branch, "--project", "Quadro da squad");
+  assert.equal(rejectedProject.status, 2, rejectedProject.stdout + rejectedProject.stderr);
+  assert.match(rejectedProject.stdout, /fixture-project-update-failed/);
+  assert.match(rejectedProject.stdout, /hook ✓ shipper — critical/);
+  assert.match(await readFile(path.join(planning, "STATE.md"), "utf8"), /Gate:\*\* `blocked`/);
+  await rm(failProject);
 
   await writeFile(path.join(cwd, "fix.txt"), "mudança com checkpoint staged\n");
   git("add", "fix.txt", ".planning/STATE.md");
