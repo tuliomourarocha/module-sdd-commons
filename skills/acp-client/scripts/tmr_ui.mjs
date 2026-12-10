@@ -27,6 +27,11 @@ export const paint = {
   boldMagenta: (s) => c("1;35", s),
   boldGreen: (s) => c("1;32", s),
   boldYellow: (s) => c("1;33", s),
+  // tricolor (truecolor): grená, branco e verde
+  grena: (s) => c("1;38;2;210;73;111", s),
+  branco: (s) => c("1;38;2;247;245;242", s),
+  verde: (s) => c("1;38;2;60;207;134", s),
+  onGrena: (s) => c("1;38;2;247;245;242;48;2;138;21;56", s),
 };
 
 export const icons = {
@@ -37,7 +42,7 @@ export const icons = {
   warn: paint.yellow("⚠"),
   arrow: paint.gray("❯"),
   dot: paint.gray("·"),
-  agent: paint.magenta("◆"),
+  agent: paint.grena("⚽"),
   info: paint.blue("ℹ"),
 };
 
@@ -51,16 +56,17 @@ const TMR_ART = [
   ["   ██║   ", "██║ ╚═╝ ██║", "██║  ██║"],
   ["   ╚═╝   ", "╚═╝     ╚═╝", "╚═╝  ╚═╝"],
 ];
-const LETTER_COLORS = [paint.brightCyan, paint.boldMagenta, paint.boldGreen];
+const LETTER_COLORS = [paint.grena, paint.branco, paint.verde];
+const stripes = (n) => Array.from({ length: n }, (_, i) => [paint.grena, paint.branco, paint.verde][Math.floor(i / (n / 3))]("━")).join("");
 
-export function banner(subtitle = "ACP — Squad Orchestrator") {
+export function banner(subtitle = "ACP — Squad Tricolor") {
+  console.log(`  ${stripes(48)}`);
   for (const row of TMR_ART) {
     console.log("  " + row.map((seg, col) => LETTER_COLORS[col](seg)).join(" "));
   }
-  console.log("");
-  console.log(`  ${paint.gray("─".repeat(46))}`);
-  console.log(`  ${paint.bold("TMR")} ${paint.gray("·")} ${paint.dim(subtitle)}`);
-  console.log(`  ${paint.gray("planner → builder → reviewer")} ${paint.gray("sobre Agent Client Protocol")}`);
+  console.log(`  ${stripes(48)}`);
+  console.log(`  ${paint.onGrena(" ⚽ TMR ")} ${paint.dim(subtitle)} ${paint.gray("· Laranjeiras")}`);
+  console.log(`  ${paint.grena("Técnico")} ${paint.gray("→")} ${paint.branco("Camisa 10")} ${paint.gray("→")} ${paint.branco("VAR")} ${paint.gray("→")} ${paint.verde("Camisa 9")}  ${paint.gray("sobre Agent Client Protocol")}`);
   console.log("");
 }
 

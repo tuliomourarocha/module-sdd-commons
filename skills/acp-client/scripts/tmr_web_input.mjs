@@ -11,8 +11,8 @@ const resumePromise = new Promise((resolve) => { resolveResume = resolve; });
 export const send = (message) => { if (process.connected) process.send(message); };
 export const role = () => currentRole;
 export const setRole = (value) => { currentRole = value; };
-export function log(level, text, append = false) {
-  if (text) send({ type: "log", level, text: stripVTControlCharacters(text), role: currentRole, append });
+export function log(level, text, append = false, event = undefined) {
+  if (text) send({ type: "log", level, text: stripVTControlCharacters(text), role: currentRole, append, event });
 }
 
 export function clearPrompts() {

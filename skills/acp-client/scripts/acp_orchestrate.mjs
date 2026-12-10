@@ -23,6 +23,7 @@ import { changesRequested, fixerFor, needsCodegraphExploration, phaseProblem, se
 import { codexRtkEnv, observeRtk, reviewCodexRtk } from "./tmr_rtk.mjs";
 import { createToolSavings } from "./tmr_savings.mjs";
 import { SessionUsage, summarizeUsage } from "./tmr_usage.mjs";
+import { SQUAD, narrate } from "./tmr_futebol.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 // scripts → acp-client → skills → raiz do pacote/repo
@@ -737,6 +738,7 @@ async function main() {
     };
     const rolePrompt = [await rolePromptFor(role), instructions].filter(Boolean).join("\n\n");
     statuses[role] = "running";
+    narrate(input.log, "kickoff", role);
     checkpointPlanning();
     metrics.start(role);
     publish();
@@ -874,8 +876,9 @@ async function main() {
           if (!phaseApproved) {
             statuses[role] = "waiting";
             publish();
-            const title = role === "shipper" ? "Executar os hooks do shipper?" : `Iniciar o agente ${role}?`;
-            if (!(await askYN(title, "s", ROLE_DESC[role]))) return null;
+            const { name, position, job } = SQUAD[role];
+            narrate(input.log, "call", role);
+            if (!(await askYN(`Escalar ${name} · ${position}?`, "s", `${job}\n(${role}: ${ROLE_DESC[role]})`))) return null;
             phaseApproved = true;
           }
           const scope = role === "reviewer" &&
@@ -892,6 +895,7 @@ async function main() {
 
           if (role === "shipper") {
             statuses[role] = "running";
+            narrate(input.log, "kickoff", role);
             checkpointPlanning();
             metrics.start(role);
             publish();
@@ -930,6 +934,7 @@ async function main() {
             blocker.summary = ["Review solicitou mudanças.", handoffs.reviewer].filter(Boolean).join(" ");
           }
           input.log("warn", error);
+          narrate(input.log, "card", role);
           checkpoint();
           checkpointPlanning("blocked");
           publish();
@@ -942,6 +947,7 @@ async function main() {
       }
       blocker = null;
       if (settled.rewind) {
+        narrate(input.log, "var", role);
         statuses.reviewer = "queued";
         statuses.shipper = "queued";
         checkpoint();
@@ -951,11 +957,13 @@ async function main() {
       }
       metrics.end(role);
       statuses[role] = "completed";
+      narrate(input.log, "goal", role);
       checkpoint();
       checkpointPlanning(role === "shipper" ? "completed" : "running");
       publish();
     }
     input.send({ type: "clear_checkpoint" });
+    narrate(input.log, "whistle");
     outcome = "completed";
     return outcome;
   } catch (error) {
@@ -963,6 +971,7 @@ async function main() {
       statuses[input.role()] = "failed";
       metrics.end(input.role());
       blocker = { role: input.role(), error: error.message };
+      narrate(input.log, "red", input.role());
     }
     outcome = "failed";
     throw error;

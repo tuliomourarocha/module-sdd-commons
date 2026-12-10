@@ -59,12 +59,14 @@ export async function serveTmr(argv) {
   let revision = 0;
   let checkpoint = null;
 
-  function append(run, { level, text, role, append }) {
+  const EVENTS = new Set(["call", "kickoff", "goal", "card", "var", "whistle", "red"]);
+  function append(run, { level, text, role, append, event }) {
     const last = run.logs.at(-1);
     if (append && last?.streaming && last.role === role && last.text.length < 4000) {
       last.text += text.slice(0, 12000);
     } else {
-      run.logs.push({ id: ++sequence, level, text: text.slice(0, 12000), role, streaming: append, time: Date.now() });
+      run.logs.push({ id: ++sequence, level, text: text.slice(0, 12000), role, streaming: append, time: Date.now(),
+        ...(EVENTS.has(event) ? { event } : {}) });
       if (run.logs.length > 600) run.logs.shift();
     }
     revision++;
@@ -202,7 +204,7 @@ export async function serveTmr(argv) {
   });
   origin = `http://127.0.0.1:${server.address().port}`;
   const url = `${origin}/#${token}`;
-  console.log(`TMR · Console ACP\n${url}`);
+  console.log(`⚽ TMR · Console ACP Tricolor\n${url}`);
   if (!argv.includes("--no-open")) {
     const command = { darwin: "open", win32: "explorer.exe" }[process.platform] ?? "xdg-open";
     const browser = spawn(command, [url], { stdio: "ignore" });

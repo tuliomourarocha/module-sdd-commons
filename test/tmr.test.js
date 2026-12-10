@@ -62,7 +62,8 @@ test("mantém o gate do shipper interativo quando os hooks e o diagnóstico falh
     outputs: { planner: "=== PLAN ===\nDetalhe do plano em memória\n\nHANDOFF: Usar contrato existente" },
   } });
   const { prompt: gate } = await answer((await resume).prompt, true);
-  assert.match(gate.title, /Executar os hooks/);
+  assert.match(gate.title, /Escalar Camisa 9 · Centroavante/);
+  assert.match(gate.hint, /shipper:/);
   const { prompt: blocked } = await answer(gate, true);
   assert.match(blocked.title, /Retomar etapa.*shipper/);
   assert.match(blocked.hint, /destino de push/);

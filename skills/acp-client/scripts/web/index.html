@@ -4,42 +4,61 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>TMR · Console ACP</title>
+  <meta name="theme-color" content="#8a1538">
+  <title>TMR · Console ACP Tricolor</title>
   <link rel="stylesheet" href="/tmr.css">
   <script src="/tmr.js" type="module"></script>
 </head>
 <body>
+  <div class="tricolor-band" aria-hidden="true"><i></i><i></i><i></i></div>
   <header class="topbar">
     <div class="shell top">
-      <a class="brand" href="#overview" aria-label="TMR, visão geral"><span class="logo" aria-hidden="true">⌁</span><strong>TMR<span class="accent">.</span></strong><span class="brand-tail">CONSOLE ACP</span></a>
+      <a class="brand" href="#overview" aria-label="TMR Tricolor, campo">
+        <span class="logo" aria-hidden="true">
+          <svg viewBox="0 0 40 44" width="34" height="38"><defs><clipPath id="jersey"><path d="M12 2 L4 6 L0 16 L7 19 L8 42 L32 42 L33 19 L40 16 L36 6 L28 2 Q20 9 12 2 Z"/></clipPath></defs><g clip-path="url(#jersey)"><rect width="40" height="44" fill="#8a1538"/><rect x="8" width="6" height="44" fill="#f7f5f2"/><rect x="14" width="6" height="44" fill="#00703c"/><rect x="20" width="6" height="44" fill="#f7f5f2"/><rect x="26" width="6" height="44" fill="#8a1538"/><rect x="32" width="8" height="44" fill="#00703c"/></g><path d="M12 2 L4 6 L0 16 L7 19 L8 42 L32 42 L33 19 L40 16 L36 6 L28 2 Q20 9 12 2 Z" fill="none" stroke="#f7f5f2" stroke-opacity=".55" stroke-width="1.2"/></svg>
+        </span>
+        <strong>TMR<span class="accent">.</span></strong><span class="brand-tail">TRICOLOR · ACP</span>
+      </a>
       <nav aria-label="Navegação principal">
-        <button class="tab selected" data-view="overview"><span aria-hidden="true">⊞</span> Visão geral</button>
-        <button class="tab" data-view="processes"><span aria-hidden="true">◇</span> Processos</button>
-        <button class="tab" data-view="logs"><span aria-hidden="true">▣</span> Logs</button>
+        <button class="tab selected" data-view="overview"><span aria-hidden="true">⚽</span> Campo</button>
+        <button class="tab" data-view="processes"><span aria-hidden="true">▤</span> Partidas</button>
+        <button class="tab" data-view="logs"><span aria-hidden="true">◉</span> Narração</button>
       </nav>
-      <div class="controls"><span id="mode" class="pill running">Ambiente local</span><button id="settings" class="icon-btn" title="Configurações" aria-label="Configurações">⚙</button></div>
+      <div class="controls"><span id="mode" class="pill running">Laranjeiras · local</span><button id="settings" class="icon-btn" title="Configurações" aria-label="Configurações">⚙</button></div>
     </div>
   </header>
 
   <main class="shell" id="overview">
-    <section class="hero" aria-label="Centro de operações">
+    <section class="hero" aria-label="Centro de comando">
       <canvas id="wave" aria-hidden="true"></canvas>
-      <div class="protocol"><span>PROTOCOLO ACP</span> V.01</div>
-      <div class="hero-copy"><div class="eyebrow">⌁ CENTRO DE OPERAÇÕES</div><h1>TMR<span class="accent">.</span></h1><p>Orquestre e acompanhe seus agentes em tempo real.</p></div>
-      <span class="hero-cross" aria-hidden="true">+</span>
+      <div class="hero-copy">
+        <div class="eyebrow"><span class="live-dot" aria-hidden="true"></span> CENTRO DE COMANDO · LARANJEIRAS</div>
+        <h1>TMR<span class="accent">.</span></h1>
+        <p>Escale, oriente e acompanhe sua squad tricolor em campo — ao vivo.</p>
+      </div>
+      <div class="scoreboard" role="status" aria-live="polite" aria-label="Placar da partida">
+        <div class="score-period" id="period">PRÉ-JOGO</div>
+        <div class="score-row">
+          <span class="team home"><span class="crest" aria-hidden="true"></span>TMR</span>
+          <b id="score-home">0</b><span class="score-x">×</span><b id="score-away">0</b>
+          <span class="team away">BUGS<span class="crest away" aria-hidden="true"></span></span>
+        </div>
+        <div class="score-clock mono" id="match-clock">00:00:00</div>
+      </div>
     </section>
-    <div class="page-heading"><div><h2 id="view-title">Visão geral</h2><p id="subtitle">Execuções, logs e telemetria em um só lugar.</p></div><button class="primary" id="start"><span aria-hidden="true">＋</span> Nova execução</button></div>
+    <div class="ticker" aria-label="Últimos lances"><span class="ticker-tag">AO VIVO</span><div class="ticker-track"><p id="ticker">Aguardando o apito inicial…</p></div></div>
+    <div class="page-heading"><div><h2 id="view-title">Campo</h2><p id="subtitle">Partidas, narração e estatísticas em um só lugar.</p></div><button class="primary" id="start"><span aria-hidden="true">⚽</span> Apito inicial</button></div>
     <p id="notice" role="status" hidden></p>
     <div class="dashboard">
       <div class="main-column">
         <section class="panel" id="processes">
-          <header class="panel-head"><h3><span class="tile" aria-hidden="true">◇</span> Processos <span class="count" id="process-count">0</span></h3><div><button id="stop-phase" class="secondary" disabled>Parar agente</button> <button id="cancel" class="secondary" disabled>▫ &nbsp; Cancelar</button></div></header>
-          <div class="table-scroll"><table><thead><tr><th>Execução</th><th>Agente</th><th>Status</th><th>Duração</th><th><span class="sr-only">Detalhes</span></th></tr></thead><tbody id="run-rows"></tbody></table></div>
+          <header class="panel-head"><h3><span class="tile" aria-hidden="true">▤</span> Partidas <span class="count" id="process-count">0</span></h3><div><button id="stop-phase" class="secondary" disabled>⏸ Tempo técnico</button> <button id="cancel" class="secondary" disabled>■ Encerrar partida</button></div></header>
+          <div class="table-scroll"><table><thead><tr><th>Partida</th><th>Em campo</th><th>Situação</th><th>Tempo</th><th><span class="sr-only">Detalhes</span></th></tr></thead><tbody id="run-rows"></tbody></table></div>
         </section>
         <section class="panel" id="logs">
-          <header class="panel-head"><h3><span class="tile" aria-hidden="true">▣</span> Logs dos agentes</h3><div class="controls"><button class="live" id="live" aria-pressed="true"><span class="toggle"></span> Ao vivo</button><button class="icon-btn" id="download" title="Baixar logs" aria-label="Baixar logs">↓</button></div></header>
+          <header class="panel-head"><h3><span class="tile" aria-hidden="true">◉</span> Narração ao vivo</h3><div class="controls"><button class="live" id="live" aria-pressed="true"><span class="toggle"></span> Ao vivo</button><button class="icon-btn" id="download" title="Baixar súmula" aria-label="Baixar súmula">↓</button></div></header>
           <div class="log-bar">
-            <div class="filters" aria-label="Filtrar logs"><button data-filter="all" class="selected">Todos</button><button data-filter="info">Info</button><button data-filter="tool">Ferramentas</button><button data-filter="warn">Avisos</button><button data-filter="file">Arquivos</button></div>
+            <div class="filters" aria-label="Filtrar lances"><button data-filter="all" class="selected">Todos</button><button data-filter="lance">⚽ Narração</button><button data-filter="info">Jogo</button><button data-filter="tool">Tática</button><button data-filter="warn">Faltas</button><button data-filter="file">Passes</button></div>
             <span class="mono muted" id="log-count"></span>
           </div>
           <ul id="log-rows" class="log-rows"></ul>
@@ -47,17 +66,20 @@
         </section>
       </div>
       <aside class="side-column">
-        <section class="panel"><header class="panel-head"><h3><span class="tile" aria-hidden="true">⟐</span> Issue em foco</h3><span id="issue-status"></span></header><div id="issue" class="panel-body"></div></section>
-        <section class="panel"><header class="panel-head"><h3><span class="tile" aria-hidden="true">⌁</span> Uso e custos</h3><span class="mono muted metric-caption">POR SESSÃO</span></header><div id="metrics" class="metric-grid"></div></section>
-        <section class="panel"><header class="panel-head"><h3><span class="tile" aria-hidden="true">♧</span> Rastreamento de agentes <span class="count" id="agent-count">0</span></h3></header><ul id="agents" class="side-list"></ul></section>
-        <section class="panel"><header class="panel-head"><h3><span class="tile" aria-hidden="true">ϟ</span> Skills e hooks</h3></header><ul id="activity" class="side-list"></ul></section>
+        <section class="panel"><header class="panel-head"><h3><span class="tile" aria-hidden="true">◎</span> Objetivo da partida</h3><span id="issue-status"></span></header><div id="issue" class="panel-body"></div></section>
+        <section class="panel"><header class="panel-head"><h3><span class="tile" aria-hidden="true">⚑</span> Escalação <span class="count" id="agent-count">0</span></h3></header><div id="formation" class="formation" aria-hidden="true"></div><ul id="agents" class="side-list"></ul></section>
+        <section class="panel"><header class="panel-head"><h3><span class="tile" aria-hidden="true">#</span> Estatísticas</h3><span class="mono muted metric-caption">POR PARTIDA</span></header><div id="metrics" class="metric-grid"></div></section>
+        <section class="panel"><header class="panel-head"><h3><span class="tile" aria-hidden="true">ϟ</span> Jogadas ensaiadas</h3></header><ul id="activity" class="side-list"></ul></section>
       </aside>
     </div>
-    <form id="steer" hidden class="steer"><label for="message">Enviar mensagem ao agente</label><div><input id="message" required maxlength="12000" placeholder="Escreva uma instrução"><button class="primary">Enviar</button></div></form>
-    <footer class="site-footer mono"><span>TMR<span class="accent">.</span> &nbsp; Console ACP</span><span id="workspace">Ambiente local</span></footer>
+    <form id="steer" hidden class="steer"><label for="message">📣 Orientação da beira do campo</label><div><input id="message" required maxlength="12000" placeholder="Grite uma instrução para quem está em campo"><button class="primary">Enviar</button></div></form>
+    <footer class="site-footer mono"><span>TMR<span class="accent">.</span> &nbsp; Console ACP · Time de Guerreiros</span><span id="workspace">Laranjeiras · local</span></footer>
   </main>
 
+  <div id="celebration" class="celebration" hidden aria-hidden="true"><div class="goal-burst"><span class="goal-ball">⚽</span><strong id="celebration-title">GOOOL!</strong><p id="celebration-text"></p></div></div>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
   <dialog id="prompt"><form id="prompt-form"></form></dialog>
-  <dialog id="preferences"><form method="dialog"><div class="dialog-header"><h2>Configurações</h2><button class="icon-btn" aria-label="Fechar">×</button></div><div class="dialog-body"><label class="setting"><input type="checkbox" id="motion"> Reduzir animações</label><p class="muted" id="project"></p></div></form></dialog>
+  <dialog id="preferences"><form method="dialog"><div class="dialog-header"><h2>Configurações</h2><button class="icon-btn" aria-label="Fechar">×</button></div><div class="dialog-body"><label class="setting"><input type="checkbox" id="motion"> Reduzir animações (sem comemoração de gol)</label><p class="muted" id="project"></p></div></form></dialog>
 </body>
 </html>
